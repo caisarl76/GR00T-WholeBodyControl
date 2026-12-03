@@ -83,12 +83,19 @@ class StandingReset:
         from .harness_profile import LEFT_ARM_BOUNDS, RIGHT_ARM_BOUNDS, WAIST_BOUNDS
 
         self._right_arm_bounds = np.asarray(list(RIGHT_ARM_BOUNDS.values())).T
-        self._joint_bounds = np.asarray(
+        model_low, model_high = np.asarray(
             list(WAIST_BOUNDS.values()) + list(LEFT_ARM_BOUNDS.values()) + list(RIGHT_ARM_BOUNDS.values())).T
         low, high = self._right_arm_bounds
         measured = self._position[_BOUNDED_PLANNER_INDICES]
-        if np.any(measured < self._joint_bounds[0]) or np.any(measured > self._joint_bounds[1]):
+        if np.any(measured < model_low) or np.any(measured > model_high):
             raise ValueError("Measured waist or arm exceeds G1 joint limits")
+        # The planner encodes positions as float32. Round each endpoint inward.
+        command_low = model_low.astype(np.float32)
+        command_high = model_high.astype(np.float32)
+        self._command_low = np.where(
+            command_low < model_low, np.nextafter(command_low, command_high), command_low)
+        self._command_high = np.where(
+            command_high > model_high, np.nextafter(command_high, command_low), command_high)
         self._compensate_tracking_bias = compensate_tracking_bias
         if not np.isfinite(joint_tolerance_rad) or joint_tolerance_rad <= 0:
             raise ValueError("Standing reset requires a positive finite joint tolerance")
@@ -151,6 +158,9 @@ class StandingReset:
             self._target[24:] = self._position[24:]
             self.stage = 0
 
+        # Capture the physical ready target before clipping the first hold command.
+        self._position[_BOUNDED_PLANNER_INDICES] = np.clip(measured, self._command_low, self._command_high)
+
     @property
     def target(self):
         return self._final_target.copy()
@@ -209,12 +219,13 @@ class StandingReset:
                 error = np.where(np.abs(error) > self._tracking_deadband, error, 0.0)
                 self._tracking_trim = np.clip(self._tracking_trim + dt * error, -self._lead[:17], self._lead[:17])
                 reference[:17] += self._tracking_trim
-        reference[_BOUNDED_PLANNER_INDICES] = np.clip(reference[_BOUNDED_PLANNER_INDICES], *self._joint_bounds)
+        reference[_BOUNDED_PLANNER_INDICES] = np.clip(
+            reference[_BOUNDED_PLANNER_INDICES], self._command_low, self._command_high)
         # A measured joint can fall back after reaching a reference. Retract
         # toward the feasible interval rather than freezing an excessive lead.
         lower, upper = measured - self._lead, measured + self._lead
-        lower[_BOUNDED_PLANNER_INDICES] = np.maximum(lower[_BOUNDED_PLANNER_INDICES], self._joint_bounds[0])
-        upper[_BOUNDED_PLANNER_INDICES] = np.minimum(upper[_BOUNDED_PLANNER_INDICES], self._joint_bounds[1])
+        lower[_BOUNDED_PLANNER_INDICES] = np.maximum(lower[_BOUNDED_PLANNER_INDICES], self._command_low)
+        upper[_BOUNDED_PLANNER_INDICES] = np.minimum(upper[_BOUNDED_PLANNER_INDICES], self._command_high)
         if np.any(lower > upper):
             raise ValueError("Joint feedback cannot satisfy G1 joint and lead bounds")
         bounded_reference = np.clip(reference, lower, upper)
@@ -222,7 +233,7 @@ class StandingReset:
         if np.any(np.abs(candidate - measured) > self._lead + 1e-8):
             raise ValueError("Joint feedback moved beyond the rate-limited lead bound")
         bounded = candidate[_BOUNDED_PLANNER_INDICES]
-        if np.any(bounded < self._joint_bounds[0]) or np.any(bounded > self._joint_bounds[1]):
+        if np.any(bounded < self._command_low) or np.any(bounded > self._command_high):
             raise ValueError("Joint feedback cannot satisfy G1 joint and lead bounds")
         self._position = candidate
         if self.stage == 0:

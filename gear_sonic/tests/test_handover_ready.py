@@ -4,8 +4,10 @@ from test_harness_control import PROFILE, Hooks, request, state
 import yaml
 
 from gear_sonic.utils.inference.harness_control import HarnessControl
+from gear_sonic.utils.inference.harness_profile import LEFT_ARM_BOUNDS, RIGHT_ARM_BOUNDS, WAIST_BOUNDS
 from gear_sonic.utils.inference.standing_reset import StandingReset, _WRIST_PLANNER_INDICES
 from gear_sonic.utils.teleop.xr_upperbody_bridge import G1_UPPER_BODY_JOINT_INDICES
+from gear_sonic.utils.teleop.zmq.zmq_planner_sender import unpack_pose_message
 
 TARGET = [-.1, -.08, .3, -.21, 1.7, -.09, -.07]
 RAISED = [.011, -.68, -.60, .16, 1.09, -.16, -.49]
@@ -460,3 +462,27 @@ def test_measured_waist_beyond_joint_limits_is_rejected(motor, value):
     s["body_q_measured_motor"][motor] = value
     with pytest.raises(ValueError, match="Measured waist or arm exceeds G1 joint limits"):
         StandingReset(s, s["left_hand_q_measured"], np.zeros(7), right_arm_target=TARGET)
+
+
+# Motors 12-28 and their model limits, in motor order.
+BOUNDED_LIMITS = list(WAIST_BOUNDS.values()) + list(LEFT_ARM_BOUNDS.values()) + list(RIGHT_ARM_BOUNDS.values())
+
+
+# The planner sends float32. A command at a float64 limit such as 2.618 arrives as
+# 2.6180000305, and the next reset rejects that value as measured feedback.
+@pytest.mark.parametrize("motor,bound", [(12 + i, b) for i, pair in enumerate(BOUNDED_LIMITS) for b in pair])
+def test_commands_at_a_joint_limit_arrive_inside_it_and_restart_a_reset(motor, bound):
+    s = state()
+    body = np.asarray(s["body_q_measured_motor"], dtype=float)
+    body[motor] = bound
+    s["body_q_measured_motor"] = body.tolist()
+    reset = StandingReset(s, s["left_hand_q_measured"], np.zeros(7), right_arm_target=TARGET,
+                          compensate_tracking_bias=True)
+    index = G1_UPPER_BODY_JOINT_INDICES.index(motor)
+    low, high = BOUNDED_LIMITS[motor - 12]
+    for command in [reset.command] + [reset.advance(s, .05) for _ in range(5)]:
+        sent = unpack_pose_message(command.encode(), topic="planner")["upper_body_position"]
+        assert low <= sent[index] <= high
+        body[G1_UPPER_BODY_JOINT_INDICES] = sent
+        StandingReset(dict(s, body_q_measured_motor=body.tolist()), s["left_hand_q_measured"], np.zeros(7),
+                      right_arm_target=TARGET)
