@@ -4,8 +4,10 @@ from test_harness_control import PROFILE, Hooks, request, state
 import yaml
 
 from gear_sonic.utils.inference.harness_control import HarnessControl
+from gear_sonic.utils.inference.harness_profile import LEFT_ARM_BOUNDS, RIGHT_ARM_BOUNDS, WAIST_BOUNDS
 from gear_sonic.utils.inference.standing_reset import StandingReset, _WRIST_PLANNER_INDICES
 from gear_sonic.utils.teleop.xr_upperbody_bridge import G1_UPPER_BODY_JOINT_INDICES
+from gear_sonic.utils.teleop.zmq.zmq_planner_sender import unpack_pose_message
 
 TARGET = [-.1, -.08, .3, -.21, 1.7, -.09, -.07]
 RAISED = [.011, -.68, -.60, .16, 1.09, -.16, -.49]
@@ -429,5 +431,58 @@ def test_left_arm_compensation_never_commands_past_its_joint_limit(motor, bound)
 def test_measured_left_arm_beyond_joint_limits_is_rejected(motor, value):
     s = state()
     s["body_q_measured_motor"][motor] = value
-    with pytest.raises(ValueError, match="Measured arm exceeds G1 joint limits"):
+    with pytest.raises(ValueError, match="Measured waist or arm exceeds G1 joint limits"):
         StandingReset(s, s["left_hand_q_measured"], np.zeros(7), right_arm_target=TARGET)
+
+
+WAIST_LIMITS = [(12, 2.618), (12, -2.618), (13, .52), (13, -.52), (14, .52), (14, -.52)]
+
+
+# A ready return holds the measured waist, so trim pushes it toward the limit.
+@pytest.mark.parametrize("motor,bound", WAIST_LIMITS)
+def test_waist_compensation_never_commands_past_its_joint_limit(motor, bound):
+    s = state()
+    body = np.asarray(s["body_q_measured_motor"])
+    body[motor] = bound
+    body[22:29] = TARGET
+    s["body_q_measured_motor"] = body.tolist()
+    reset = StandingReset(s, s["left_hand_q_measured"], np.zeros(7), right_arm_target=TARGET,
+                          compensate_tracking_bias=True)
+    body[motor] = bound - np.sign(bound) * .1  # Steady 0.1 rad tracking lag.
+    s["body_q_measured_motor"] = body.tolist()
+    index = G1_UPPER_BODY_JOINT_INDICES.index(motor)
+    for _ in range(40):
+        commanded = reset.advance(s, .05).upper_body_position[index]
+        assert abs(commanded) <= abs(bound) + 1e-12
+
+
+@pytest.mark.parametrize("motor,value", [(12, 2.7), (12, -2.7), (13, .53), (13, -.53), (14, .53), (14, -.53)])
+def test_measured_waist_beyond_joint_limits_is_rejected(motor, value):
+    s = state()
+    s["body_q_measured_motor"][motor] = value
+    with pytest.raises(ValueError, match="Measured waist or arm exceeds G1 joint limits"):
+        StandingReset(s, s["left_hand_q_measured"], np.zeros(7), right_arm_target=TARGET)
+
+
+# Motors 12-28 and their model limits, in motor order.
+BOUNDED_LIMITS = list(WAIST_BOUNDS.values()) + list(LEFT_ARM_BOUNDS.values()) + list(RIGHT_ARM_BOUNDS.values())
+
+
+# The planner sends float32. A command at a float64 limit such as 2.618 arrives as
+# 2.6180000305, and the next reset rejects that value as measured feedback.
+@pytest.mark.parametrize("motor,bound", [(12 + i, b) for i, pair in enumerate(BOUNDED_LIMITS) for b in pair])
+def test_commands_at_a_joint_limit_arrive_inside_it_and_restart_a_reset(motor, bound):
+    s = state()
+    body = np.asarray(s["body_q_measured_motor"], dtype=float)
+    body[motor] = bound
+    s["body_q_measured_motor"] = body.tolist()
+    reset = StandingReset(s, s["left_hand_q_measured"], np.zeros(7), right_arm_target=TARGET,
+                          compensate_tracking_bias=True)
+    index = G1_UPPER_BODY_JOINT_INDICES.index(motor)
+    low, high = BOUNDED_LIMITS[motor - 12]
+    for command in [reset.command] + [reset.advance(s, .05) for _ in range(5)]:
+        sent = unpack_pose_message(command.encode(), topic="planner")["upper_body_position"]
+        assert low <= sent[index] <= high
+        body[G1_UPPER_BODY_JOINT_INDICES] = sent
+        StandingReset(dict(s, body_q_measured_motor=body.tolist()), s["left_hand_q_measured"], np.zeros(7),
+                      right_arm_target=TARGET)
