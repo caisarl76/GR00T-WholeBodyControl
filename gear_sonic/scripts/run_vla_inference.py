@@ -24,6 +24,7 @@ Keyboard commands (received via ZMQ from the standalone keyboard publisher):
 """
 
 from dataclasses import dataclass
+from typing import Literal
 import queue
 import threading
 import time
@@ -115,6 +116,11 @@ class InferenceConfig:
     """The language prompt for the VLA policy."""
 
     # Initial pose
+    initial_pose: Literal["nvidia", "planner"] = "nvidia"
+    """Pose that 'i' moves to. "nvidia": the built-in raised-forearm token.
+    "planner": the planner's current standing token (read from g1_debug
+    ``token_state`` at the PLANNER -> POSE switch), so the switch causes no motion."""
+
     initial_pose_blend_duration: float = 1.0
     """Duration (seconds) for smooth interpolation to initial pose. The robot
     blends from its current motion token to the initial pose token over this
@@ -355,6 +361,23 @@ def _inference_worker_loop(
 # ---------------------------------------------------------------------------
 
 
+PLANNER_TOKEN_PRIME_S = 1.0  # hold the captured token this long before the POSE switch
+
+
+def read_planner_token(subscriber, timeout_s: float = 1.0, dim: int = 64):
+    """Return a fresh, finite ``token_state`` (float32[dim]) from g1_debug, or None."""
+    deadline = time.monotonic() + timeout_s
+    while time.monotonic() < deadline:
+        msg = subscriber.get_msg()
+        token = None if msg is None else msg.get("token_state")
+        if token is not None:
+            token = np.asarray(token, dtype=np.float32).reshape(-1)
+            if token.shape == (dim,) and np.all(np.isfinite(token)):
+                return token
+        time.sleep(0.005)
+    return None
+
+
 def _compute_closed_hand_joints(side: str) -> np.ndarray:
     """Compute closed hand joint positions using G1GripperInverseKinematicsSolver."""
     side_str = "left" if side.upper() == "L" else "right"
@@ -382,6 +405,15 @@ def main(config: InferenceConfig):
         host=config.state_zmq_host,
         port=config.state_zmq_port,
     )
+
+    # Own socket: state_subscriber is read by the inference worker thread, and
+    # ZMQ sockets must not be shared between threads.
+    token_subscriber = (
+        ZMQStateSubscriber(host=config.state_zmq_host, port=config.state_zmq_port)
+        if config.initial_pose == "planner"
+        else None
+    )
+    rest_token: np.ndarray | None = None  # planner standing token ("planner" mode)
 
     camera_subscriber = ComposedCameraClientSensor(
         server_ip=config.camera_host, port=config.camera_port
@@ -413,6 +445,9 @@ def main(config: InferenceConfig):
     initial_pose_left_hand_closed = False
     initial_pose_right_hand_closed = False
 
+    def initial_token() -> np.ndarray:
+        return LATENT_INITIAL_MOTION_TOKEN if rest_token is None else rest_token
+
     def publish_initial_pose():
         """Publish initial pose command to move robot to starting position."""
         print("Moving to initial pose")
@@ -427,7 +462,7 @@ def main(config: InferenceConfig):
             else np.zeros(7, dtype=np.float32)
         )
         zmq_message = pack_latent_action_message(
-            motion_token=LATENT_INITIAL_MOTION_TOKEN,
+            motion_token=initial_token(),
             frame_index=np.array([0], dtype=np.int64),
             left_hand_joints=left_hand,
             right_hand_joints=right_hand,
@@ -451,7 +486,7 @@ def main(config: InferenceConfig):
             return False
 
         start_token = last_sent_motion_token.copy()
-        target_token = LATENT_INITIAL_MOTION_TOKEN.copy()
+        target_token = initial_token().copy()
         num_steps = max(1, round(config.action_publish_rate * duration_s))
         step_period = 1.0 / config.action_publish_rate
 
@@ -530,7 +565,7 @@ def main(config: InferenceConfig):
         nonlocal pause_loop, cpp_loop_running, cpp_mode
         nonlocal initial_pose_left_hand_closed, initial_pose_right_hand_closed
         nonlocal cached_action_chunk, action_chunk_index, last_inference_time
-        nonlocal zmq_frame_counter, last_sent_motion_token
+        nonlocal zmq_frame_counter, last_sent_motion_token, rest_token
 
         key = keyboard_listener.read_msg()
         if key is None:
@@ -553,6 +588,20 @@ def main(config: InferenceConfig):
         elif key == "f":
             print("Keyboard: 'f' (stop recording failure -- handled by data exporter)")
         elif key == "i":
+            if config.initial_pose == "planner":
+                if cpp_loop_running and cpp_mode == "PLANNER":
+                    token = read_planner_token(token_subscriber)
+                    if token is None:
+                        print("No planner token_state on g1_debug - staying in PLANNER mode.")
+                        return
+                    rest_token = token
+                    last_sent_motion_token = token.copy()
+                    # Prime the deploy with the token before the switch (a
+                    # blend from the token to itself is a hold).
+                    blend_to_initial_pose(PLANNER_TOKEN_PRIME_S)
+                elif rest_token is None:
+                    print("No planner token captured yet - press 'k' (PLANNER mode), then 'i'.")
+                    return
             if cpp_loop_running and cpp_mode == "PLANNER":
                 if send_cpp_control_command(start=True, planner=False):
                     print("Switched to POSE mode (from PLANNER mode)")
@@ -760,6 +809,8 @@ def main(config: InferenceConfig):
         zmq_socket.close()
         zmq_context.term()
         state_subscriber.close()
+        if token_subscriber is not None:
+            token_subscriber.close()
         keyboard_listener.close()
         print("Shutdown complete.")
 
