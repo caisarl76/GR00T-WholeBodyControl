@@ -151,7 +151,10 @@ class ImageMessageSchema:
         )
 
     def asdict(self) -> dict[str, Any]:
-        return {"timestamps": self.timestamps, "images": self.images}
+        out: dict[str, Any] = {"timestamps": self.timestamps, "images": self.images}
+        if self.intrinsics:
+            out["intrinsics"] = self.intrinsics
+        return out
 
 
 # =============================================================================

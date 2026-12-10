@@ -34,6 +34,8 @@ class RealSenseConfig:
     color_image_dim: tuple[int, int] = (640, 480)
     fps: int = 15
     enable_depth: bool = False
+    # Left IR imager at depth_image_dim, unaligned: keeps the stereo module's full ~89 deg 16:9 view.
+    enable_ir: bool = False
     mount_position: str = CameraMountPosition.EGO_VIEW.value
 
 
@@ -91,13 +93,35 @@ class RealSenseSensor(Sensor, SensorServer):
                     rs.format.z16,
                     config.fps,
                 )
+            if config.enable_ir:
+                self.config.enable_stream(
+                    rs.stream.infrared,
+                    1,
+                    config.depth_image_dim[0],
+                    config.depth_image_dim[1],
+                    rs.format.y8,
+                    config.fps,
+                )
             profile = self.pipeline.start(self.config)
+            self._intrinsics = {}
+            if config.enable_ir:
+                ir_intr = (
+                    profile.get_stream(rs.stream.infrared, 1).as_video_stream_profile().get_intrinsics()
+                )
+                self._intrinsics[f"{mount_position}_ir"] = {
+                    "fx": float(ir_intr.fx),
+                    "fy": float(ir_intr.fy),
+                    "ppx": float(ir_intr.ppx),
+                    "ppy": float(ir_intr.ppy),
+                    "width": int(ir_intr.width),
+                    "height": int(ir_intr.height),
+                }
             if config.enable_depth:
                 self._align = rs.align(rs.stream.color)
                 color_intr = (
                     profile.get_stream(rs.stream.color).as_video_stream_profile().get_intrinsics()
                 )
-                self._intrinsics = {
+                self._intrinsics[mount_position] = {
                     "fx": float(color_intr.fx),
                     "fy": float(color_intr.fy),
                     "ppx": float(color_intr.ppx),
@@ -118,7 +142,7 @@ class RealSenseSensor(Sensor, SensorServer):
             self.start_server(port)
         print(
             f"Done initializing RealSense sensor: "
-            f"{selected_serial} (fps={config.fps}, depth={config.enable_depth})"
+            f"{selected_serial} (fps={config.fps}, depth={config.enable_depth}, ir={config.enable_ir})"
         )
 
     def read(self) -> dict[str, Any] | None:
@@ -128,6 +152,11 @@ class RealSenseSensor(Sensor, SensorServer):
             print(f"ERROR! Failed to wait for frames: {e}")
             return None
 
+        # Take IR before alignment: align reprojects onto the color view.
+        ir_frame = frames.get_infrared_frame(1) if self._realsense_config.enable_ir else None
+        if self._realsense_config.enable_ir and not ir_frame:
+            print("WARNING! No IR frame")
+            return None
         if self._realsense_config.enable_depth:
             frames = self._align.process(frames)
         color_frame = frames.get_color_frame()
@@ -168,12 +197,11 @@ class RealSenseSensor(Sensor, SensorServer):
         if self._realsense_config.enable_depth:
             timestamps[f"{self.mount_position}_depth"] = current_time
             images[f"{self.mount_position}_depth"] = depth_image
-        if self._realsense_config.enable_depth:
-            return {
-                "timestamps": timestamps,
-                "images": images,
-                "intrinsics": {self.mount_position: self._intrinsics},
-            }
+        if ir_frame:
+            timestamps[f"{self.mount_position}_ir"] = current_time
+            images[f"{self.mount_position}_ir"] = np.asanyarray(ir_frame.get_data()).copy()
+        if self._intrinsics:
+            return {"timestamps": timestamps, "images": images, "intrinsics": self._intrinsics}
         return {"timestamps": timestamps, "images": images}
 
     def serialize(self, data: dict[str, Any]) -> dict[str, Any]:
@@ -184,31 +212,27 @@ class RealSenseSensor(Sensor, SensorServer):
         )
         return serialized_msg.serialize()
 
+    def _image_specs(self) -> dict[str, tuple[tuple[int, ...], type]]:
+        """Shape and dtype of each image ``read()`` returns, keyed by observation name."""
+        color_w, color_h = self._realsense_config.color_image_dim
+        depth_w, depth_h = self._realsense_config.depth_image_dim
+        specs: dict[str, tuple[tuple[int, ...], type]] = {
+            "color_image": ((color_h, color_w, 3), np.uint8),
+            # Depth is aligned to the color stream, so it has the color resolution.
+            "depth_image": ((color_h, color_w, 1), np.uint16),
+        }
+        if self._realsense_config.enable_ir:
+            # IR is not aligned: it keeps the depth/IR stream resolution.
+            specs["ir_image"] = ((depth_h, depth_w), np.uint8)
+        return specs
+
     def observation_space(self):
         if gym is None:
             return None
         return gym.spaces.Dict(
             {
-                "color_image": gym.spaces.Box(
-                    low=0,
-                    high=255,
-                    shape=(
-                        self._realsense_config.color_image_dim[1],
-                        self._realsense_config.color_image_dim[0],
-                        3,
-                    ),
-                    dtype=np.uint8,
-                ),
-                "depth_image": gym.spaces.Box(
-                    low=0,
-                    high=255,
-                    shape=(
-                        self._realsense_config.depth_image_dim[1],
-                        self._realsense_config.depth_image_dim[0],
-                        1,
-                    ),
-                    dtype=np.uint16,
-                ),
+                name: gym.spaces.Box(low=0, high=255, shape=shape, dtype=dtype)
+                for name, (shape, dtype) in self._image_specs().items()
             }
         )
 
