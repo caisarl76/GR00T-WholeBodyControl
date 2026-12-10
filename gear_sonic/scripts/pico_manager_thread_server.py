@@ -3201,6 +3201,7 @@ def run_pico_manager(
     hand_input_code = {"optical": 0, "controller": 1, "off": 2}[hand_input]
     keyboard = ManagerKeyboard()
     chords = ControllerChords()
+    controller_hold = {}  # last valid sample per side, see read_controllers
     mode_epoch = 0
     sample_generation = 0
     hand_log = HandCaptureLog(hand_log_dir, hand_profile) if hand_log_dir else None
@@ -3330,7 +3331,7 @@ def run_pico_manager(
                     continue
             keys = keyboard.poll()
             if input_source == "xrt" and callable(getattr(xrt, "get_left_controller_snapshot", None)):
-                control_frame = read_controllers(xrt)
+                control_frame = read_controllers(xrt, controller_hold, tick_ns)
             else:
                 # Existing controller-only installs retain their legacy SDK API.
                 a, b, x, y = get_abxy_buttons(reader)

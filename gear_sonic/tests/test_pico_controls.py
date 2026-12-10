@@ -40,8 +40,11 @@ def test_elapsed_debounce_and_priority_suppresses_subset():
     "keys,expected",
     [
         (("a", "x"), "tracking"),
-        (("grip", "a", "x"), "record"),
-        (("grip", "a", "b", "x"), "abort"),
+        (("grip", "a"), "record"),
+        (("grip", "b"), "abort"),
+        # Grip is the pinch hold: it must not change what a mode-switch chord means.
+        (("grip", "a", "x"), "tracking"),
+        (("grip", "b", "y"), "freeze"),
         (("a", "b"), "locomotion_next"),
     ],
 )
@@ -59,7 +62,7 @@ def test_exact_deadline_priorities_and_requires_full_neutral(keys, expected):
     assert not resolver.wait_release
 
 
-def test_bounce_and_packet_loss_cancel_without_action_and_rearm_neutral():
+def test_bounce_cancels_debounce_without_action():
     resolver = armed()
     press(resolver, "ax", 50)
     press(resolver, "", 70)
@@ -67,12 +70,99 @@ def test_bounce_and_packet_loss_cancel_without_action_and_rearm_neutral():
     assert press(resolver, "ax", 119) is None
     assert resolver.deadline is None
     press(resolver, "ax", 120)
-    assert press(resolver, "ax", 300, fresh=False) is None
-    assert press(resolver, "abxy", 400) is None
-    press(resolver, "", 410)
-    press(resolver, "", 450)
-    press(resolver, "abxy", 460)
-    assert press(resolver, "abxy", 500) == "sonic"
+    assert resolver.deadline == 320_000_000
+
+
+def test_one_stale_tick_between_fresh_ticks_keeps_the_chord():
+    resolver = armed()
+    press(resolver, "ax", 50)
+    press(resolver, "ax", 90)
+    assert press(resolver, "ax", 200, fresh=False) is None
+    assert not resolver.wait_release
+    assert press(resolver, "ax", 220) is None
+    assert press(resolver, "ax", 290) == "tracking"
+
+
+def test_stale_ticks_ignore_their_button_values():
+    resolver = armed()
+    press(resolver, "ax", 50)
+    press(resolver, "ax", 90)
+    # A stale frame is neutral input; it must not count as a release or a press.
+    assert press(resolver, "", 200, fresh=False) is None
+    assert press(resolver, "abxy", 220, fresh=False) is None
+    assert press(resolver, "ax", 290) == "tracking"
+
+
+def test_sustained_packet_loss_cancels_and_needs_release():
+    resolver = armed()
+    press(resolver, "ax", 50)
+    press(resolver, "ax", 90)
+    for ms in range(100, 100 + 150, 10):
+        assert press(resolver, "ax", ms, fresh=False) is None
+        assert not resolver.wait_release
+    assert press(resolver, "ax", 250, fresh=False) is None
+    assert resolver.wait_release
+    # The chord is still held when the link comes back: no action until a full release.
+    assert press(resolver, "ax", 260) is None
+    assert press(resolver, "abxy", 2000) is None
+    press(resolver, "", 2010)
+    press(resolver, "", 2050)
+    press(resolver, "abxy", 2060)
+    assert press(resolver, "abxy", 2100) == "sonic"
+
+
+def test_alternating_stale_ticks_do_not_add_up_to_sustained_loss():
+    resolver = armed()
+    for step, ms in enumerate(range(50, 400, 10)):
+        assert press(resolver, "", ms, fresh=step % 2 == 0) is None
+    assert not resolver.wait_release
+
+
+def test_held_grip_does_not_block_policy_stop():
+    resolver = armed()
+    for ms in range(50, 1001, 10):  # a long pinch hold at the 100 Hz poll rate
+        assert press(resolver, ("grip",), ms) is None
+    assert not resolver.wait_release
+    press(resolver, ("grip", "a", "b", "x", "y"), 1010)
+    assert press(resolver, ("grip", "a", "b", "x", "y"), 1050) == "sonic"
+
+
+def test_grip_held_before_start_does_not_block_policy_stop():
+    resolver = ControllerChords()
+    press(resolver, ("grip",), 0)
+    press(resolver, ("grip",), 40)
+    press(resolver, ("grip", "a", "b", "x", "y"), 50)
+    assert press(resolver, ("grip", "a", "b", "x", "y"), 90) == "sonic"
+
+
+def test_grip_first_then_face_button_still_records():
+    resolver = armed()
+    press(resolver, ("grip",), 50)
+    press(resolver, ("grip",), 390)
+    press(resolver, ("grip", "a"), 400)
+    press(resolver, ("grip", "a"), 440)
+    assert press(resolver, ("grip", "a"), 639) is None
+    assert press(resolver, ("grip", "a"), 640) == "record"
+
+
+def test_rearm_needs_only_face_buttons_released():
+    resolver = armed()
+    press(resolver, ("grip", "a"), 50)
+    press(resolver, ("grip", "a"), 90)
+    assert press(resolver, ("grip", "a"), 290) == "record"
+    press(resolver, ("grip",), 300)
+    press(resolver, ("grip",), 340)
+    assert not resolver.wait_release
+    press(resolver, ("grip", "b"), 350)
+    press(resolver, ("grip", "b"), 390)
+    assert press(resolver, ("grip", "b"), 590) == "abort"
+
+
+def test_single_face_button_without_grip_does_nothing():
+    resolver = armed()
+    press(resolver, "a", 50)
+    press(resolver, "a", 90)
+    assert press(resolver, "a", 290) is None
 
 
 def sample(**changes):
@@ -146,3 +236,35 @@ def test_keyboard_ignores_o_and_preserves_order_without_blocking():
     finally:
         os.close(read_fd)
         os.close(write_fd)
+
+
+def _sdk(left, right):
+    return SimpleNamespace(get_left_controller_snapshot=left, get_right_controller_snapshot=right)
+
+
+def test_one_stale_sample_holds_the_last_hand_input():
+    samples = [sample(grip=0.9, trigger=0.7), sample(grip=0.9, trigger=0.7, receipt_age_ns=100_000_000)]
+    sdk = _sdk(lambda: samples.pop(0), lambda: sample(trigger=0.4))
+    hold = {}
+    first = read_controllers(sdk, hold, 0)
+    assert first["fresh"] and first["inputs"] == (False, 0.7, 0.4, 0.9, 0.0)
+    second = read_controllers(sdk, hold, 20_000_000)
+    assert not second["fresh"]  # still reported, so chords and recording see the gap
+    assert second["inputs"] == (False, 0.7, 0.4, 0.9, 0.0)  # hand does not open
+
+
+def test_sustained_stale_side_goes_neutral_after_the_hold_window():
+    stale = sample(grip=0.9, trigger=0.7, receipt_age_ns=100_000_000)
+    samples = [sample(grip=0.9, trigger=0.7)]
+    sdk = _sdk(lambda: samples.pop(0) if samples else stale, lambda: sample(trigger=0.4))
+    hold = {}
+    read_controllers(sdk, hold, 0)
+    assert read_controllers(sdk, hold, 149_000_000)["inputs"][3] == 0.9
+    lost = read_controllers(sdk, hold, 150_000_000)
+    assert lost["inputs"] == (False, 0.0, 0.4, 0.0, 0.0)  # left neutral, right unaffected
+    assert not lost["fresh"]
+
+
+def test_never_valid_side_has_nothing_to_hold():
+    sdk = _sdk(lambda: None, lambda: sample())
+    assert read_controllers(sdk, {}, 0)["inputs"] == (False, 0.0, 0.0, 0.0, 0.0)
