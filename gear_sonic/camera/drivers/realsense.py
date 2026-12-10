@@ -212,31 +212,27 @@ class RealSenseSensor(Sensor, SensorServer):
         )
         return serialized_msg.serialize()
 
+    def _image_specs(self) -> dict[str, tuple[tuple[int, ...], type]]:
+        """Shape and dtype of each image ``read()`` returns, keyed by observation name."""
+        color_w, color_h = self._realsense_config.color_image_dim
+        depth_w, depth_h = self._realsense_config.depth_image_dim
+        specs: dict[str, tuple[tuple[int, ...], type]] = {
+            "color_image": ((color_h, color_w, 3), np.uint8),
+            # Depth is aligned to the color stream, so it has the color resolution.
+            "depth_image": ((color_h, color_w, 1), np.uint16),
+        }
+        if self._realsense_config.enable_ir:
+            # IR is not aligned: it keeps the depth/IR stream resolution.
+            specs["ir_image"] = ((depth_h, depth_w), np.uint8)
+        return specs
+
     def observation_space(self):
         if gym is None:
             return None
         return gym.spaces.Dict(
             {
-                "color_image": gym.spaces.Box(
-                    low=0,
-                    high=255,
-                    shape=(
-                        self._realsense_config.color_image_dim[1],
-                        self._realsense_config.color_image_dim[0],
-                        3,
-                    ),
-                    dtype=np.uint8,
-                ),
-                "depth_image": gym.spaces.Box(
-                    low=0,
-                    high=255,
-                    shape=(
-                        self._realsense_config.depth_image_dim[1],
-                        self._realsense_config.depth_image_dim[0],
-                        1,
-                    ),
-                    dtype=np.uint16,
-                ),
+                name: gym.spaces.Box(low=0, high=255, shape=shape, dtype=dtype)
+                for name, (shape, dtype) in self._image_specs().items()
             }
         )
 

@@ -1,3 +1,6 @@
+import sys
+from unittest import mock
+
 import msgpack
 import msgpack_numpy as m
 import numpy as np
@@ -47,3 +50,55 @@ def test_uint8_ir_round_trips_as_jpeg():
     # Decoded with IMREAD_COLOR: grayscale comes back replicated across 3 channels.
     assert out.images["ego_view_ir"].shape == (8, 16, 3)
     assert np.abs(out.images["ego_view_ir"][..., 0].astype(int) - ir).max() <= 8
+
+
+def test_client_read_keeps_ir_intrinsics(monkeypatch):
+    from gear_sonic.camera.composed_camera import ComposedCameraClientSensor
+
+    ir_intr = {"fx": 380.0, "fy": 380.0, "ppx": 320.0, "ppy": 240.0, "width": 640, "height": 480}
+    schema = ImageMessageSchema(
+        timestamps={"ego_view": 1.0, "ego_view_ir": 1.0},
+        images={
+            "ego_view": np.zeros((4, 4, 3), np.uint8),
+            "ego_view_ir": np.zeros((4, 4), np.uint8),
+        },
+        intrinsics={"ego_view_ir": ir_intr},
+    )
+    wire = msgpack.unpackb(
+        msgpack.packb(schema.serialize(), use_bin_type=True), object_hook=m.decode
+    )
+    monkeypatch.setattr(ComposedCameraClientSensor, "start_client", lambda *a, **k: None)
+    monkeypatch.setattr(
+        ComposedCameraClientSensor, "receive_message_nonblocking", lambda *a, **k: wire
+    )
+    out = ComposedCameraClientSensor().read()
+    assert out["intrinsics"]["ego_view_ir"] == ir_intr
+    assert set(out["images"]) == {"ego_view", "ego_view_ir"}
+
+
+def test_client_read_has_no_intrinsics_key_without_intrinsics():
+    msg = ImageMessageSchema(timestamps={}, images={"ego_view": np.zeros((4, 4, 3), np.uint8)})
+    assert set(msg.asdict()) == {"timestamps", "images"}
+
+
+def test_realsense_specs_follow_alignment_when_resolutions_differ(monkeypatch):
+    # No camera needed: only the declared shapes are checked.
+    monkeypatch.setitem(sys.modules, "pyrealsense2", mock.MagicMock())
+    monkeypatch.delitem(sys.modules, "gear_sonic.camera.drivers.realsense", raising=False)
+    from gear_sonic.camera.drivers.realsense import RealSenseConfig, RealSenseSensor
+
+    config = RealSenseConfig()
+    config.color_image_dim = (1280, 720)
+    config.depth_image_dim = (640, 480)
+    config.enable_depth = True
+    config.enable_ir = True
+    sensor = RealSenseSensor.__new__(RealSenseSensor)
+    sensor._realsense_config = config
+
+    specs = sensor._image_specs()
+    assert specs["color_image"] == ((720, 1280, 3), np.uint8)
+    assert specs["depth_image"] == ((720, 1280, 1), np.uint16)  # aligned to color
+    assert specs["ir_image"] == ((480, 640), np.uint8)  # raw IR stream size
+
+    config.enable_ir = False
+    assert "ir_image" not in sensor._image_specs()

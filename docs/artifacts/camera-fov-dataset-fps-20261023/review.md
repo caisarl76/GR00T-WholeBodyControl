@@ -1,6 +1,6 @@
 # D435i frame comparison and humanoid dataset FPS
 
-Checked 2026-10-23. This follows the [camera audit](../camera-review-20261019/review.md) and [VLA FPS research](../vla-camera-fps-20261022/review.md).
+Checked 2026-10-23. This follows the [camera audit](../camera-review-20261019/review.md) and the VLA FPS research of 2026-10-22 (`vla-camera-fps-20261022`, not checked in).
 
 ## Actual camera frames
 
