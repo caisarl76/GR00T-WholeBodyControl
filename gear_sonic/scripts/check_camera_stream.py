@@ -1,0 +1,188 @@
+"""Check a live camera stream: image sizes against the published intrinsics.
+
+Reads frames through ``ComposedCameraClientSensor.read()`` (the same path the
+data exporter and VLA inference use) and prints one PASS/FAIL line per check.
+The exit code is 0 only when every check passes.
+
+Usage (camera server already running):
+    python gear_sonic/scripts/check_camera_stream.py --camera-host 192.168.0.223 \
+        --depth --ir --expect-color 1280x720 --expect-ir 640x480
+
+Rules:
+    color  <mount>        must be H x W x 3.
+    depth  <mount>_depth  is aligned to color: same size as color, and the same
+                          width/height as the ``<mount>`` (color) intrinsics.
+    IR     <mount>_ir     is not aligned: same width/height as the
+                          ``<mount>_ir`` intrinsics.
+A missing image, a missing intrinsics entry, or no new frame within the timeout
+is a FAIL.
+"""
+
+from dataclasses import dataclass
+import sys
+import time
+from typing import Any, Optional
+
+import tyro
+
+Check = tuple[bool, str]  # (passed, one printed line)
+
+
+@dataclass
+class CheckCameraStreamConfig:
+    camera_host: str = "localhost"
+    """Camera server hostname."""
+
+    camera_port: int = 5555
+    """Camera server port."""
+
+    mount: str = "ego_view"
+    """Camera mount position to check."""
+
+    depth: bool = False
+    """Require the aligned depth stream and the color intrinsics."""
+
+    ir: bool = False
+    """Require the IR stream and its intrinsics."""
+
+    expect_color: Optional[str] = None
+    """Expected color size as WxH, for example 1280x720."""
+
+    expect_ir: Optional[str] = None
+    """Expected IR size as WxH, for example 640x480."""
+
+    timeout: float = 10.0
+    """Seconds to wait for each new frame."""
+
+
+def parse_size(text: str) -> tuple[int, int]:
+    """'1280x720' -> (1280, 720)."""
+    width, height = text.lower().split("x")
+    return int(width), int(height)
+
+
+def _size(image) -> tuple[int, int]:
+    return int(image.shape[1]), int(image.shape[0])
+
+
+def _fmt(size: tuple[int, int] | None) -> str:
+    return "missing" if size is None else f"{size[0]}x{size[1]}"
+
+
+def _intrinsics_size(intrinsics: dict, key: str) -> tuple[int, int] | None:
+    entry = intrinsics.get(key)
+    if not entry or "width" not in entry or "height" not in entry:
+        return None
+    return int(entry["width"]), int(entry["height"])
+
+
+def _line(name: str, actual, reference_label: str, reference) -> Check:
+    passed = actual is not None and reference is not None and actual == reference
+    verdict = "PASS" if passed else "FAIL"
+    return passed, f"{verdict}  {name:<16} image {_fmt(actual):<10} {reference_label} {_fmt(reference)}"
+
+
+def check_message(
+    message: dict[str, Any],
+    mount: str,
+    require_depth: bool,
+    require_ir: bool,
+    expect_color: tuple[int, int] | None = None,
+    expect_ir: tuple[int, int] | None = None,
+) -> list[Check]:
+    """Compare each stream's image size with its reference size."""
+    images = message.get("images") or {}
+    intrinsics = message.get("intrinsics") or {}
+    checks: list[Check] = []
+
+    color = images.get(mount)
+    color_size = _size(color) if color is not None else None
+    if color is None or color.ndim != 3 or color.shape[2] != 3:
+        shape = None if color is None else tuple(color.shape)
+        checks.append((False, f"FAIL  {mount:<16} color image missing or not HxWx3 (shape {shape})"))
+    else:
+        checks.append((True, f"PASS  {mount:<16} image {_fmt(color_size):<10} HxWx3 color"))
+    if expect_color is not None:
+        checks.append(_line(mount, color_size, "expected", expect_color))
+
+    if require_depth:
+        name = f"{mount}_depth"
+        depth = images.get(name)
+        depth_size = _size(depth) if depth is not None else None
+        checks.append(_line(name, depth_size, "color image", color_size))
+        checks.append(_line(name, depth_size, f"intrinsics[{mount}]", _intrinsics_size(intrinsics, mount)))
+        is_uint16 = depth is not None and str(depth.dtype) == "uint16"
+        dtype = None if depth is None else depth.dtype
+        checks.append((is_uint16, f"{'PASS' if is_uint16 else 'FAIL'}  {name:<16} dtype {dtype} (uint16 needed)"))
+        has_scale = "depth_scale" in (intrinsics.get(mount) or {})
+        checks.append(
+            (has_scale, f"{'PASS' if has_scale else 'FAIL'}  {name:<16} depth_scale in intrinsics[{mount}]")
+        )
+
+    if require_ir:
+        name = f"{mount}_ir"
+        ir = images.get(name)
+        ir_size = _size(ir) if ir is not None else None
+        checks.append(_line(name, ir_size, f"intrinsics[{name}]", _intrinsics_size(intrinsics, name)))
+        if expect_ir is not None:
+            checks.append(_line(name, ir_size, "expected", expect_ir))
+
+    return checks
+
+
+def wait_for_new_frame(client, mount: str, after: float | None, timeout: float, sleep=time.sleep):
+    """Return the first message whose ``mount`` timestamp is newer than ``after``, else None."""
+    deadline = time.monotonic() + timeout
+    while time.monotonic() < deadline:
+        message = client.read(blocking=False)
+        if message and message.get("images"):
+            stamp = (message.get("timestamps") or {}).get(mount)
+            if after is None or (stamp is not None and stamp > after):
+                return message
+        sleep(0.02)
+    return None
+
+
+def run(client, config: CheckCameraStreamConfig) -> bool:
+    first = wait_for_new_frame(client, config.mount, None, config.timeout)
+    if first is None:
+        print(f"FAIL  no frame from {config.camera_host}:{config.camera_port} in {config.timeout:.0f}s")
+        return False
+    stamp = (first.get("timestamps") or {}).get(config.mount)
+    if stamp is None:
+        print(f"FAIL  no '{config.mount}' timestamp; streams present: {sorted(first.get('images', {}))}")
+        return False
+    # A second, newer frame shows the stream is live and not one stale message.
+    message = wait_for_new_frame(client, config.mount, stamp, config.timeout)
+    if message is None:
+        print(f"FAIL  no NEW '{config.mount}' frame in {config.timeout:.0f}s (stream is stalled)")
+        return False
+    print(f"PASS  new frame received, {message['timestamps'][config.mount] - stamp:.3f}s after the first")
+
+    checks = check_message(
+        message,
+        config.mount,
+        config.depth,
+        config.ir,
+        parse_size(config.expect_color) if config.expect_color else None,
+        parse_size(config.expect_ir) if config.expect_ir else None,
+    )
+    for _, line in checks:
+        print(line)
+    passed = all(ok for ok, _ in checks)
+    print("RESULT: PASS" if passed else "RESULT: FAIL")
+    return passed
+
+
+def main(config: CheckCameraStreamConfig) -> int:
+    from gear_sonic.camera.composed_camera import ComposedCameraClientSensor
+
+    client = ComposedCameraClientSensor(server_ip=config.camera_host, port=config.camera_port)
+    try:
+        return 0 if run(client, config) else 1
+    finally:
+        client.close()
+
+
+if __name__ == "__main__":
+    sys.exit(main(tyro.cli(CheckCameraStreamConfig)))
