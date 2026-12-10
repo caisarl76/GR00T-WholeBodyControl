@@ -1,3 +1,5 @@
+import importlib.util
+from pathlib import Path
 import sys
 from unittest import mock
 
@@ -83,9 +85,21 @@ def test_client_read_has_no_intrinsics_key_without_intrinsics():
 
 def test_realsense_specs_follow_alignment_when_resolutions_differ(monkeypatch):
     # No camera needed: only the declared shapes are checked.
+    # Load the driver under a test-only name so the mocked SDK never reaches the
+    # real import cache (sys.modules["gear_sonic.camera.drivers.realsense"]).
+    import gear_sonic.camera.drivers as drivers
+
+    canonical = "gear_sonic.camera.drivers.realsense"
+    cached_before = sys.modules.get(canonical)
     monkeypatch.setitem(sys.modules, "pyrealsense2", mock.MagicMock())
-    monkeypatch.delitem(sys.modules, "gear_sonic.camera.drivers.realsense", raising=False)
-    from gear_sonic.camera.drivers.realsense import RealSenseConfig, RealSenseSensor
+    spec = importlib.util.spec_from_file_location(
+        "_realsense_under_test", Path(drivers.__file__).with_name("realsense.py")
+    )
+    driver = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(driver)
+    assert sys.modules.get(canonical) is cached_before
+    assert "_realsense_under_test" not in sys.modules
+    RealSenseConfig, RealSenseSensor = driver.RealSenseConfig, driver.RealSenseSensor
 
     config = RealSenseConfig()
     config.color_image_dim = (1280, 720)
@@ -102,3 +116,10 @@ def test_realsense_specs_follow_alignment_when_resolutions_differ(monkeypatch):
 
     config.enable_ir = False
     assert "ir_image" not in sensor._image_specs()
+
+
+def test_mocked_realsense_sdk_does_not_leak():
+    # Runs after the test above: neither the mock SDK nor a driver bound to it may remain.
+    assert not isinstance(sys.modules.get("pyrealsense2"), mock.MagicMock)
+    cached = sys.modules.get("gear_sonic.camera.drivers.realsense")
+    assert cached is None or not isinstance(cached.rs, mock.MagicMock)
