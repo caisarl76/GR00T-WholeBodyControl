@@ -79,6 +79,8 @@ class SkillDefinition:
     prompt: str
     completion_criteria: str
     completion_action: str = "reset_standing"
+    # Read by VoLo's runner, which pauses each attempt at this many seconds; not enforced here.
+    max_duration_s: float | None = None
 
 
 @dataclass(frozen=True)
@@ -218,11 +220,13 @@ def load_profile(path: Path) -> G1Profile:
             or key in {"reset_standing", "reset_ready", "walk_for", "turn_by"}
             or not isinstance(spec, dict)
             or not {"prompt", "completion_criteria"} <= spec.keys()
-            or spec.keys() - {"prompt", "completion_criteria", "completion_action"}
+            or spec.keys() - {"prompt", "completion_criteria", "completion_action", "max_duration_s"}
         ):
             raise ValueError("Invalid skill entry")
-        if any(type(v) is not str or not v.strip() for v in spec.values()):
+        if any(type(v) is not str or not v.strip() for k, v in spec.items() if k != "max_duration_s"):
             raise ValueError("Empty skill text")
+        if "max_duration_s" in spec and not (finite_number(spec["max_duration_s"]) and spec["max_duration_s"] > 0):
+            raise ValueError("Invalid skill max_duration_s")
         if spec.get("completion_action", "reset_standing") not in {
             "reset_standing",
             "hold",
