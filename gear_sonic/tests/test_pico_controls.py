@@ -186,6 +186,30 @@ def test_gap_longer_than_grace_between_frames_needs_release():
     assert _actions(resolver, frames) == ["tracking"]
 
 
+def test_gap_time_does_not_count_as_button_release():
+    # sonic, one released frame, gap, one released frame, four buttons again:
+    # the second sonic (a policy start after a stop) must not fire.
+    resolver = armed()
+    frames = [(60, "abxy", True), (100, "abxy", True), (120, "", True)]
+    frames += [(ms, "", False) for ms in (140, 160, 180)]
+    frames += [(200, "", True)] + [(ms, "abxy", True) for ms in range(220, 600, 20)]
+    assert _actions(resolver, frames) == ["sonic"]
+    assert resolver.wait_release
+
+
+def test_release_is_confirmed_by_40ms_of_fresh_input_after_a_gap():
+    resolver = armed()
+    frames = [(60, "abxy", True), (100, "abxy", True), (120, "", True)]
+    frames += [(ms, "", False) for ms in (140, 160, 180)]
+    frames += [(200, "", True), (220, "", True)]
+    assert _actions(resolver, frames) == ["sonic"]
+    assert resolver.wait_release  # only 20 ms of fresh release so far
+    assert press(resolver, "", 240) is None
+    assert not resolver.wait_release
+    frames = [(ms, "abxy", True) for ms in range(260, 400, 20)]
+    assert _actions(resolver, frames) == ["sonic"]
+
+
 def test_alternating_stale_ticks_do_not_add_up_to_sustained_loss():
     resolver = armed()
     for step, ms in enumerate(range(50, 400, 10)):

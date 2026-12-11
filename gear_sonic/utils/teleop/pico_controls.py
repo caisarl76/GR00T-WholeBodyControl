@@ -123,6 +123,9 @@ class ControllerChords:
         if not fresh:
             if self.stale_since is None:
                 self.stale_since = now_ns
+            # Gap time is not release time either: the 40 ms release check starts
+            # again from fresh input.
+            self.neutral_since = None
             if now_ns - self.stale_since < self.STALE_GRACE_NS:
                 return None  # short gap: keep state, ignore this frame's buttons
             self._cancel(now_ns)
