@@ -145,6 +145,47 @@ def test_short_gap_does_not_lose_a_plain_grip_record():
     assert _actions(resolver, frames) == ["record"]
 
 
+def test_recovery_with_two_buttons_never_fires_sonic():
+    # A+X stable, one A+B+X+Y sample, gap, then only B+Y: sonic must not fire.
+    resolver = armed()
+    frames = [(50, "ax", True), (90, "ax", True), (120, "abxy", True)]
+    frames += [(140, "", False), (160, "", False)]
+    frames += [(ms, "by", True) for ms in range(180, 600, 20)]
+    assert _actions(resolver, frames) == ["freeze"]
+
+
+def test_sonic_needs_all_four_buttons_in_the_current_frame():
+    # Normal polling cannot reach "four stable, fewer pressed" without firing first,
+    # so set that state directly: the guard must hold whatever path leads there.
+    resolver = armed()
+    resolver.raw = dict.fromkeys(resolver.BUTTONS, True)
+    resolver.stable = resolver.raw.copy()
+    resolver.deadline = 300_000_000
+    assert press(resolver, "by", 100) is None
+    assert press(resolver, "abxy", 110) == "sonic"
+
+
+def test_all_four_held_through_a_short_gap_still_stops_the_policy():
+    resolver = armed()
+    frames = [(50, "abxy", True), (60, "", False), (80, "", False)]
+    frames += [(ms, "abxy", True) for ms in range(90, 200, 10)]
+    assert _actions(resolver, frames) == ["sonic"]
+
+
+def test_gap_longer_than_grace_between_frames_needs_release():
+    # 20 ms manager period: the last stale frame is at 140 ms of gap, recovery at 160 ms.
+    resolver = armed()
+    frames = [(ms, "ax", True) for ms in range(60, 120, 20)]
+    frames += [(ms, "", False) for ms in range(120, 280, 20)]
+    frames += [(ms, "ax", True) for ms in range(280, 1000, 20)]
+    assert _actions(resolver, frames) == []
+    assert resolver.wait_release
+    press(resolver, "", 1000)
+    press(resolver, "", 1040)
+    frames = [(ms, "ax", True) for ms in range(1060, 1400, 20)]
+    assert _actions(resolver, frames) == ["tracking"]
+
+
 def test_alternating_stale_ticks_do_not_add_up_to_sustained_loss():
     resolver = armed()
     for step, ms in enumerate(range(50, 400, 10)):

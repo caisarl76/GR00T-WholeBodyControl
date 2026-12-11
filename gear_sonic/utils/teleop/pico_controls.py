@@ -112,26 +112,34 @@ class ControllerChords:
         self.deadline = None
         self.stale_since = None
 
+    def _cancel(self, now_ns):
+        self.wait_release = True
+        self.neutral_since = self.deadline = None
+        self.raw = dict.fromkeys(self.BUTTONS, False)
+        self.stable = self.raw.copy()
+        self.changed_at = dict.fromkeys(self.BUTTONS, now_ns)
+
     def poll(self, buttons, now_ns, *, fresh=True):
         if not fresh:
             if self.stale_since is None:
                 self.stale_since = now_ns
             if now_ns - self.stale_since < self.STALE_GRACE_NS:
                 return None  # short gap: keep state, ignore this frame's buttons
-            self.wait_release = True
-            self.neutral_since = self.deadline = None
-            self.raw = dict.fromkeys(self.BUTTONS, False)
-            self.stable = self.raw.copy()
-            self.changed_at = dict.fromkeys(self.BUTTONS, now_ns)
+            self._cancel(now_ns)
             return None
         if self.stale_since is not None:
-            # A short gap pauses the arbitration window, and the window stays open long
-            # enough to debounce whatever is held when the link returns.
-            if self.deadline is not None:
-                self.deadline = max(
-                    self.deadline + now_ns - self.stale_since, now_ns + self.RECOVERY_WINDOW_NS
-                )
-            self.stale_since = None
+            gap_ns, self.stale_since = now_ns - self.stale_since, None
+            if gap_ns >= self.STALE_GRACE_NS:
+                # The gap crossed the limit between two frames: same as sustained loss.
+                self._cancel(now_ns)
+            else:
+                # Gap time is not button time: anything not yet confirmed starts its
+                # debounce again from this frame.
+                self.raw = self.stable.copy()
+                # The arbitration window is paused, and stays open long enough to
+                # debounce whatever is held when the link returns.
+                if self.deadline is not None:
+                    self.deadline = max(self.deadline + gap_ns, now_ns + self.RECOVERY_WINDOW_NS)
         raw = {key: bool(buttons.get(key, False)) for key in self.BUTTONS}
         if self.wait_release:
             if any(raw[key] for key in self.FACE):
@@ -158,6 +166,8 @@ class ControllerChords:
         candidate = next((action for chord, action in self.CHORDS if chord <= down), None)
         if candidate is None and self.stable["grip"]:
             candidate = self.GRIP_CHORDS.get(down)
+        if candidate == "sonic" and not all(raw[key] for key in self.FACE):
+            candidate = None  # policy start/stop needs all four down in this frame too
         if candidate == "sonic" or now_ns >= self.deadline:
             self.wait_release = True
             self.neutral_since = self.deadline = None
