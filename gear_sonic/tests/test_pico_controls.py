@@ -80,7 +80,9 @@ def test_one_stale_tick_between_fresh_ticks_keeps_the_chord():
     assert press(resolver, "ax", 200, fresh=False) is None
     assert not resolver.wait_release
     assert press(resolver, "ax", 220) is None
-    assert press(resolver, "ax", 290) == "tracking"
+    # The 20 ms gap pauses the window: 290 + 20, and at least 80 ms after recovery.
+    assert press(resolver, "ax", 309) is None
+    assert press(resolver, "ax", 310) == "tracking"
 
 
 def test_stale_ticks_ignore_their_button_values():
@@ -90,7 +92,9 @@ def test_stale_ticks_ignore_their_button_values():
     # A stale frame is neutral input; it must not count as a release or a press.
     assert press(resolver, "", 200, fresh=False) is None
     assert press(resolver, "abxy", 220, fresh=False) is None
-    assert press(resolver, "ax", 290) == "tracking"
+    assert press(resolver, "ax", 290) is None
+    assert press(resolver, "ax", 379) is None  # 290 + the 90 ms gap
+    assert press(resolver, "ax", 380) == "tracking"
 
 
 def test_sustained_packet_loss_cancels_and_needs_release():
@@ -109,6 +113,36 @@ def test_sustained_packet_loss_cancels_and_needs_release():
     press(resolver, "", 2050)
     press(resolver, "abxy", 2060)
     assert press(resolver, "abxy", 2100) == "sonic"
+
+
+def _actions(resolver, frames):
+    return [a for a in (press(resolver, keys, ms, fresh=fresh) for ms, keys, fresh in frames) if a]
+
+
+def test_short_gap_pauses_the_window_so_a_recovered_chord_is_not_misread():
+    # Grip held, A pressed, link drops, link returns with Grip+A+X: must be tracking, never record.
+    resolver = armed()
+    frames = [(ms, ("grip",), True) for ms in range(40, 50, 10)]
+    frames += [(ms, ("grip", "a"), True) for ms in range(50, 200, 10)]
+    frames += [(ms, (), False) for ms in range(200, 300, 10)]
+    frames += [(ms, ("grip", "a", "x"), True) for ms in range(300, 700, 10)]
+    assert _actions(resolver, frames) == ["tracking"]
+
+
+def test_gap_just_before_the_deadline_still_leaves_time_to_debounce():
+    resolver = armed()
+    frames = [(ms, ("grip", "a"), True) for ms in range(50, 280, 10)]
+    frames += [(280, (), False)]  # deadline was 290
+    frames += [(ms, ("grip", "a", "x"), True) for ms in range(290, 700, 10)]
+    assert _actions(resolver, frames) == ["tracking"]
+
+
+def test_short_gap_does_not_lose_a_plain_grip_record():
+    resolver = armed()
+    frames = [(ms, ("grip", "a"), True) for ms in range(50, 200, 10)]
+    frames += [(ms, (), False) for ms in range(200, 300, 10)]
+    frames += [(ms, ("grip", "a"), True) for ms in range(300, 700, 10)]
+    assert _actions(resolver, frames) == ["record"]
 
 
 def test_alternating_stale_ticks_do_not_add_up_to_sustained_loss():
@@ -242,15 +276,33 @@ def _sdk(left, right):
     return SimpleNamespace(get_left_controller_snapshot=left, get_right_controller_snapshot=right)
 
 
-def test_one_stale_sample_holds_the_last_hand_input():
-    samples = [sample(grip=0.9, trigger=0.7), sample(grip=0.9, trigger=0.7, receipt_age_ns=100_000_000)]
-    sdk = _sdk(lambda: samples.pop(0), lambda: sample(trigger=0.4))
+def test_one_stale_sample_holds_only_grip_and_trigger():
+    moving = dict(grip=0.9, trigger=0.7, axis=(0.8, -0.6), axis_click=True, menu_button=True,
+                  primary_button=True)
+    samples = [sample(**moving), sample(**moving, receipt_age_ns=100_000_000)]
+    right = sample(trigger=0.4, axis=(0.3, 0.2), primary_button=True)
+    sdk = _sdk(lambda: samples.pop(0), lambda: right)
     hold = {}
     first = read_controllers(sdk, hold, 0)
-    assert first["fresh"] and first["inputs"] == (False, 0.7, 0.4, 0.9, 0.0)
+    assert first["fresh"] and first["axes"] == (0.8, -0.6, 0.3, 0.2)
     second = read_controllers(sdk, hold, 20_000_000)
     assert not second["fresh"]  # still reported, so chords and recording see the gap
-    assert second["inputs"] == (False, 0.7, 0.4, 0.9, 0.0)  # hand does not open
+    # Hand pose inputs are held, so the hand does not open.
+    assert second["inputs"] == (False, 0.7, 0.4, 0.9, 0.0)
+    # Motion inputs of the stale side are neutral from the first stale sample.
+    assert second["axes"] == (0.0, 0.0, 0.3, 0.2)
+    assert second["clicks"] == (False, False)
+    assert second["abxy"] == (True, False, False, False)  # stale X dropped, healthy A kept
+
+
+def test_stale_right_side_stops_its_stick_and_keeps_the_left_side():
+    right = [sample(axis=(0.5, 0.5), trigger=0.6), sample(axis=(0.5, 0.5), trigger=0.6, receipt_age_ns=100_000_000)]
+    sdk = _sdk(lambda: sample(axis=(0.1, 0.9), grip=0.8), lambda: right.pop(0))
+    hold = {}
+    read_controllers(sdk, hold, 0)
+    out = read_controllers(sdk, hold, 20_000_000)
+    assert out["axes"] == (0.1, 0.9, 0.0, 0.0)
+    assert out["inputs"] == (False, 0.0, 0.6, 0.8, 0.0)
 
 
 def test_sustained_stale_side_goes_neutral_after_the_hold_window():

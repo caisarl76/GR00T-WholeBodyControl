@@ -8,8 +8,9 @@ import termios
 import tty
 
 
-# How long one side keeps its last valid sample after it goes stale. A single late
-# packet must not open the hand; a real disconnect still goes neutral after this.
+# How long one side keeps its last valid grip and trigger after it goes stale. A single
+# late packet must not open the hand; a real disconnect still goes neutral after this.
+# Sticks, clicks and buttons are never held: old motion commands must not be replayed.
 # Hardware knob: added on top of the 100 ms receipt-age limit below.
 INPUT_HOLD_NS = 150_000_000
 
@@ -18,7 +19,8 @@ def read_controllers(sdk, hold=None, now_ns=0):
     """Read each atomic controller once; absent/stale controllers are neutral.
 
     With ``hold`` (a dict the caller keeps between calls), a stale side reuses its
-    last valid sample for up to ``INPUT_HOLD_NS``. ``fresh`` is False either way.
+    last valid grip and trigger for up to ``INPUT_HOLD_NS``; everything else on that
+    side is neutral at once. ``fresh`` is False either way.
     """
     neutral = {
         "primary_button": False,
@@ -52,7 +54,8 @@ def read_controllers(sdk, hold=None, now_ns=0):
             if valid:
                 hold[side] = (sample, now_ns)
             elif side in hold and now_ns - hold[side][1] < INPUT_HOLD_NS:
-                sample = hold[side][0]
+                held = hold[side][0]
+                sample = {**neutral, "grip": held["grip"], "trigger": held["trigger"]}
             else:
                 sample = neutral
         elif not valid:
@@ -97,6 +100,8 @@ class ControllerChords:
     # Stale input shorter than this freezes the resolver; longer cancels the chord
     # and needs a full release. Hardware knob for link dropouts.
     STALE_GRACE_NS = 150_000_000
+    # Minimum window left after a short gap: two 40 ms debounce periods.
+    RECOVERY_WINDOW_NS = 80_000_000
 
     def __init__(self):
         self.raw = dict.fromkeys(self.BUTTONS, False)
@@ -119,7 +124,14 @@ class ControllerChords:
             self.stable = self.raw.copy()
             self.changed_at = dict.fromkeys(self.BUTTONS, now_ns)
             return None
-        self.stale_since = None
+        if self.stale_since is not None:
+            # A short gap pauses the arbitration window, and the window stays open long
+            # enough to debounce whatever is held when the link returns.
+            if self.deadline is not None:
+                self.deadline = max(
+                    self.deadline + now_ns - self.stale_since, now_ns + self.RECOVERY_WINDOW_NS
+                )
+            self.stale_since = None
         raw = {key: bool(buttons.get(key, False)) for key in self.BUTTONS}
         if self.wait_release:
             if any(raw[key] for key in self.FACE):
