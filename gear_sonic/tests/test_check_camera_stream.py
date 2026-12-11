@@ -1,8 +1,10 @@
+import queue
 import threading
 import time
 
 import msgpack
 import numpy as np
+import pytest
 import zmq
 
 from gear_sonic.camera.sensor_server import ImageMessageSchema
@@ -149,11 +151,18 @@ def test_all_streams_advancing_passes(capsys):
     assert capsys.readouterr().out.count("new frame") == 3
 
 
-def _serve(port_holder, stop, intrinsics):
-    """Publish frames the way the camera server does (msgpack over ZMQ PUB)."""
-    context = zmq.Context()
-    socket = context.socket(zmq.PUB)
-    port_holder.append(socket.bind_to_random_port("tcp://127.0.0.1"))
+def _serve(started, stop, intrinsics):
+    """Publish frames the way the camera server does (msgpack over ZMQ PUB).
+
+    ``started`` receives the bound port, or the exception that stopped the server.
+    """
+    try:
+        context = zmq.Context()
+        socket = context.socket(zmq.PUB)
+        started.put(socket.bind_to_random_port("tcp://127.0.0.1"))
+    except BaseException as error:  # hand the real cause to the test thread
+        started.put(error)
+        return
     while not stop.is_set():
         schema = ImageMessageSchema(
             timestamps=dict.fromkeys(("ego_view", "ego_view_depth", "ego_view_ir"), time.time()),
@@ -170,21 +179,42 @@ def _serve(port_holder, stop, intrinsics):
     context.term()
 
 
-def _run_main_against_server(intrinsics, **overrides):
-    port, stop = [], threading.Event()
-    thread = threading.Thread(target=_serve, args=(port, stop, intrinsics), daemon=True)
+def _start_server(intrinsics, serve=_serve, timeout=5.0):
+    """Start the test server; raise its error, or time out, instead of waiting forever."""
+    started, stop = queue.Queue(), threading.Event()
+    thread = threading.Thread(target=serve, args=(started, stop, intrinsics), daemon=True)
     thread.start()
-    while not port:
-        time.sleep(0.01)
+    try:
+        port = started.get(timeout=timeout)
+    except queue.Empty:
+        stop.set()
+        raise TimeoutError(f"test camera server did not start in {timeout}s") from None
+    if isinstance(port, BaseException):
+        raise port
+    return port, stop, thread
+
+
+def _run_main_against_server(intrinsics, **overrides):
+    port, stop, thread = _start_server(intrinsics)
     try:
         config = CheckCameraStreamConfig(
-            camera_host="127.0.0.1", camera_port=port[0], depth=True, ir=True,
+            camera_host="127.0.0.1", camera_port=port, depth=True, ir=True,
             expect_color="1280x720", expect_ir="640x480", timeout=5.0, **overrides,
         )
         return main(config)
     finally:
         stop.set()
         thread.join(timeout=2)
+
+
+def test_server_start_failure_reaches_the_test_instead_of_hanging():
+    def broken(started, stop, intrinsics):
+        started.put(OSError("bind failed"))
+
+    with pytest.raises(OSError, match="bind failed"):
+        _start_server({}, serve=broken)
+    with pytest.raises(TimeoutError):
+        _start_server({}, serve=lambda *args: None, timeout=0.1)
 
 
 def test_end_to_end_over_zmq_passes(capsys):
