@@ -9,6 +9,10 @@ from gear_sonic.utils.teleop.pico_recording import PROFILES, parse_pv
 INSPIRE_JOINTS = ("little_1", "ring_1", "middle_1", "index_1", "thumb_2", "thumb_1")
 INSPIRE_RANGES = np.array([1.4381, 1.4381, 1.4381, 1.4381, 0.5864, 1.1641])
 DEX3_API_TO_MODEL = [0, 1, 2, 5, 6, 3, 4]
+# Order of the Dex3 finger vectors the exporter writes (DEX3_API_TO_MODEL applied).
+# Datasets written before that permutation hold the API order under the same feature
+# names, so the order is stored in meta/info.json and checked on resume.
+DEX3_HAND_ORDER = "model"
 HAND_MAX_AGE_NS = 100_000_000
 
 
