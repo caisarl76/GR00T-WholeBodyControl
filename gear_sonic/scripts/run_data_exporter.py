@@ -50,6 +50,7 @@ from gear_sonic.data.features_sonic_vla import (
 )
 from gear_sonic.data.pico_hand_features import (
     DEX3_API_TO_MODEL,
+    DEX3_HAND_ORDER,
     INSPIRE_RANGES,
     hand_episode_features,
     join_hand_frame,
@@ -1131,6 +1132,20 @@ class GrootDataCollector:
 # ---------------------------------------------------------------------------
 
 
+def dataset_script_config(config, robot_config: dict) -> dict:
+    """Settings stored in meta/info.json and checked when a dataset is resumed."""
+    script_config = {
+        **robot_config,
+        "hand_profile": config.hand_profile,
+        "legacy_recording_controls": config.legacy_recording_controls,
+        "record_wrist_cameras": config.record_wrist_cameras,
+        "use_dummy_camera": config.use_dummy_camera,
+    }
+    if config.hand_profile == "dex3":
+        script_config["dex3_hand_order"] = DEX3_HAND_ORDER
+    return script_config
+
+
 def main(config: SonicDataExporterConfig):
     g1_rm = get_g1_robot_model(hand_profile=config.hand_profile)
 
@@ -1167,13 +1182,7 @@ def main(config: SonicDataExporterConfig):
         features=dataset_features,
         modality_config=modality_config,
         task=config.task_prompt,
-        script_config={
-            **robot_config,
-            "hand_profile": config.hand_profile,
-            "legacy_recording_controls": config.legacy_recording_controls,
-            "record_wrist_cameras": config.record_wrist_cameras,
-            "use_dummy_camera": config.use_dummy_camera,
-        },
+        script_config=dataset_script_config(config, robot_config),
     )
 
     data_collector = GrootDataCollector(

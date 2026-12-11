@@ -229,6 +229,20 @@ class Gr00tDataExporter(LeRobotDataset):
             actual_profile = obj.meta.info.get("script_config", {}).get("hand_profile", "dex3")
             if actual_profile != script_config["hand_profile"]:
                 raise ValueError("dataset hand profile differs from exporter profile")
+            expected_order = script_config.get("dex3_hand_order")
+            if expected_order is not None:
+                actual_order = obj.meta.info.get("script_config", {}).get("dex3_hand_order")
+                if actual_order is None and "teleop.hand_sample_generation" in obj.meta.features:
+                    # Managed-recording datasets were only ever written in model order.
+                    actual_order = "model"
+                if actual_order != expected_order:
+                    raise ValueError(
+                        f"dataset Dex3 finger order is {actual_order or 'not recorded'}, exporter writes "
+                        f"'{expected_order}'. Resuming would mix two finger orders under the same "
+                        f"feature names. Record into a new dataset. If you have verified that "
+                        f"{save_root} already holds '{expected_order}' order, set "
+                        f'script_config.dex3_hand_order to "{expected_order}" in its meta/info.json.'
+                    )
             for key, expected in features.items():
                 actual = obj.meta.features.get(key)
                 if (
