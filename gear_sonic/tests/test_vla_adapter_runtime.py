@@ -341,6 +341,27 @@ def test_loop_ctrl_c_sends_ten_stop_frames():
     assert logs[-1]["state"] == "SAFE_STOP"
 
 
+def test_second_signal_during_stop_still_sends_all_stop_frames():
+    core, clock, sent, tick_log, n = AdapterCore(CFG, ik=IK), _Clock(), [], io.StringIO(), [0, 0]
+
+    def get_msg():
+        n[0] += 1
+        if n[0] > 20:
+            raise KeyboardInterrupt
+        return fb()
+
+    def sleep(d):
+        clock.sleep(d)
+        n[1] += 1
+        if n[1] == 23:  # third sleep inside stop(): the second Ctrl+C
+            raise KeyboardInterrupt
+
+    code = run_loop(core, get_msg, sent.append, tick_log, feeder=PrimitiveFeeder(CFG, [(1, {"op": "wait", "seconds": 5.0})]),
+                    clock=lambda: clock.t, sleep=sleep)
+    assert code == 0 and [f["stop"] for f in sent if f is not None] == [False] * 20 + [True] * 10
+    assert json.loads(tick_log.getvalue().splitlines()[-1])["state"] == "SAFE_STOP"
+
+
 def test_loop_returns_one_on_feedback_loss():
     calls = []
 

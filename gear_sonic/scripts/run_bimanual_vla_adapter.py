@@ -491,9 +491,14 @@ def run_loop(
     def stop():
         if core is not None:
             core.scheduler.request_stop()
-            for _ in range(STOP_FRAMES):  # the core sends STOP_FRAMES stop frames in total, then None
-                send(core.tick(clock(), None))
-                sleep(PUBLISH_DT)
+            left = STOP_FRAMES  # the core sends STOP_FRAMES stop frames in total, then None
+            while left:
+                try:  # a second Ctrl+C / SIGTERM must not cut the stop frames short
+                    left -= 1
+                    send(core.tick(clock(), None))
+                    sleep(PUBLISH_DT)
+                except KeyboardInterrupt:
+                    log.warning("signal during stop: finishing the stop frames first")
             try:
                 tick_log.write(json.dumps(core.last_log) + "\n")
             except Exception:
