@@ -123,6 +123,27 @@ def test_missing_ir_timestamp_fails_even_when_color_advances(capsys):
     assert run(_FakeClient(frames), CheckCameraStreamConfig(depth=True, timeout=0.2)) is True
 
 
+def _rgb_only(stamp):
+    return {"timestamps": {"ego_view": stamp}, "images": {"ego_view": np.zeros((720, 1280, 3), np.uint8)}}
+
+
+def test_expect_ir_alone_requires_the_ir_stream(capsys):
+    frames = [_rgb_only(1.0), _rgb_only(2.0)]
+    config = CheckCameraStreamConfig(expect_ir="1280x720", timeout=0.2)
+    assert run(_FakeClient(frames), config) is False
+    assert "ego_view_ir" in capsys.readouterr().out
+    # Without any IR option the same RGB-only frames pass.
+    assert run(_FakeClient([_rgb_only(1.0), _rgb_only(2.0)]), CheckCameraStreamConfig(timeout=0.2))
+
+
+def test_expect_ir_alone_checks_the_ir_size(capsys):
+    frames = [_message(stamp=1.0), _message(stamp=2.0)]
+    assert run(_FakeClient(frames), CheckCameraStreamConfig(expect_ir="1280x720", timeout=0.2)) is False
+    assert "expected 1280x720" in capsys.readouterr().out
+    frames = [_message(stamp=1.0), _message(stamp=2.0)]
+    assert run(_FakeClient(frames), CheckCameraStreamConfig(expect_ir="640x480", timeout=0.2)) is True
+
+
 def test_all_streams_advancing_passes(capsys):
     assert run(_FakeClient([_message(stamp=1.0), _message(stamp=2.0)]), _config()) is True
     assert capsys.readouterr().out.count("new frame") == 3
@@ -168,7 +189,11 @@ def _run_main_against_server(intrinsics, **overrides):
 
 def test_end_to_end_over_zmq_passes(capsys):
     assert _run_main_against_server({"ego_view": COLOR_INTR, "ego_view_ir": IR_INTR}) == 0
-    assert "RESULT: PASS" in capsys.readouterr().out
+    out = capsys.readouterr().out
+    assert "RESULT: PASS" in out
+    import gear_sonic.camera.sensor_server as loaded
+
+    assert f"gear_sonic loaded from {loaded.__file__}" in out
 
 
 def test_end_to_end_fails_when_server_sends_no_ir_intrinsics(capsys):

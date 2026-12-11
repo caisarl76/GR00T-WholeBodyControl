@@ -4,9 +4,12 @@ Reads frames through ``ComposedCameraClientSensor.read()`` (the same path the
 data exporter and VLA inference use) and prints one PASS/FAIL line per check.
 The exit code is 0 only when every check passes.
 
-Usage (camera server already running):
-    python gear_sonic/scripts/check_camera_stream.py --camera-host 192.168.0.223 \
+Usage (camera server already running). Run it as a module from the root of the
+checkout you want to test. ``python gear_sonic/scripts/check_camera_stream.py``
+can import ``gear_sonic`` from another checkout that is installed in the venv:
+    python -m gear_sonic.scripts.check_camera_stream --camera-host 192.168.0.223 \
         --depth --ir --expect-color 1280x720 --expect-ir 640x480
+The first output line shows which ``gear_sonic`` was loaded.
 
 Rules:
     color  <mount>        must be H x W x 3.
@@ -50,7 +53,7 @@ class CheckCameraStreamConfig:
     """Expected color size as WxH, for example 1280x720."""
 
     expect_ir: Optional[str] = None
-    """Expected IR size as WxH, for example 640x480."""
+    """Expected IR size as WxH, for example 640x480. Turns the IR check on."""
 
     timeout: float = 10.0
     """Seconds to wait for each new frame."""
@@ -167,7 +170,9 @@ def wait_for_new_frame(client, streams, after: dict | None, timeout: float, slee
 
 
 def run(client, config: CheckCameraStreamConfig) -> bool:
-    streams = required_streams(config.mount, config.depth, config.ir)
+    # An expected IR size is a request to check IR: it must not pass with no IR stream.
+    require_ir = config.ir or config.expect_ir is not None
+    streams = required_streams(config.mount, config.depth, require_ir)
     first, _ = wait_for_new_frame(client, streams, None, config.timeout)
     if first is None:
         print(f"FAIL  no frame from {config.camera_host}:{config.camera_port} in {config.timeout:.0f}s")
@@ -193,7 +198,7 @@ def run(client, config: CheckCameraStreamConfig) -> bool:
         message,
         config.mount,
         config.depth,
-        config.ir,
+        require_ir,
         parse_size(config.expect_color) if config.expect_color else None,
         parse_size(config.expect_ir) if config.expect_ir else None,
     )
@@ -205,8 +210,10 @@ def run(client, config: CheckCameraStreamConfig) -> bool:
 
 
 def main(config: CheckCameraStreamConfig) -> int:
+    from gear_sonic.camera import sensor_server
     from gear_sonic.camera.composed_camera import ComposedCameraClientSensor
 
+    print(f"INFO  gear_sonic loaded from {sensor_server.__file__}")
     client = ComposedCameraClientSensor(server_ip=config.camera_host, port=config.camera_port)
     try:
         return 0 if run(client, config) else 1
