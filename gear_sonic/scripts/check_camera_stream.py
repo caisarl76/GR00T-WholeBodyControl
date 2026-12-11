@@ -14,8 +14,9 @@ Rules:
                           width/height as the ``<mount>`` (color) intrinsics.
     IR     <mount>_ir     is not aligned: same width/height as the
                           ``<mount>_ir`` intrinsics.
-A missing image, a missing intrinsics entry, or no new frame within the timeout
-is a FAIL.
+Every requested stream must also deliver a newer timestamp within the timeout.
+A missing image, a missing intrinsics entry, a missing timestamp, or a stream that
+does not advance is a FAIL.
 """
 
 from dataclasses import dataclass
@@ -130,34 +131,63 @@ def check_message(
     return checks
 
 
-def wait_for_new_frame(client, mount: str, after: float | None, timeout: float, sleep=time.sleep):
-    """Return the first message whose ``mount`` timestamp is newer than ``after``, else None."""
+def required_streams(mount: str, require_depth: bool, require_ir: bool) -> list[str]:
+    streams = [mount]
+    if require_depth:
+        streams.append(f"{mount}_depth")
+    if require_ir:
+        streams.append(f"{mount}_ir")
+    return streams
+
+
+def wait_for_new_frame(client, streams, after: dict | None, timeout: float, sleep=time.sleep):
+    """Wait for a message in which every stream in ``streams`` has a newer timestamp.
+
+    ``after`` maps stream -> earlier timestamp; None accepts the first message.
+    Returns ``(message, stalled)``: the message or None, and the streams that were
+    missing or did not advance in the last message seen.
+    """
     deadline = time.monotonic() + timeout
+    stalled = list(streams)
     while time.monotonic() < deadline:
         message = client.read(blocking=False)
         if message and message.get("images"):
-            stamp = (message.get("timestamps") or {}).get(mount)
-            if after is None or (stamp is not None and stamp > after):
-                return message
+            if after is None:
+                return message, []
+            stamps = message.get("timestamps") or {}
+            stalled = [
+                name
+                for name in streams
+                if stamps.get(name) is None or after.get(name) is None or stamps[name] <= after[name]
+            ]
+            if not stalled:
+                return message, []
         sleep(0.02)
-    return None
+    return None, stalled
 
 
 def run(client, config: CheckCameraStreamConfig) -> bool:
-    first = wait_for_new_frame(client, config.mount, None, config.timeout)
+    streams = required_streams(config.mount, config.depth, config.ir)
+    first, _ = wait_for_new_frame(client, streams, None, config.timeout)
     if first is None:
         print(f"FAIL  no frame from {config.camera_host}:{config.camera_port} in {config.timeout:.0f}s")
         return False
-    stamp = (first.get("timestamps") or {}).get(config.mount)
-    if stamp is None:
-        print(f"FAIL  no '{config.mount}' timestamp; streams present: {sorted(first.get('images', {}))}")
+    stamps = first.get("timestamps") or {}
+    missing = [name for name in streams if stamps.get(name) is None]
+    if missing:
+        for name in missing:
+            print(f"FAIL  {name:<16} no timestamp; streams present: {sorted(first.get('images', {}))}")
+        print("RESULT: FAIL")
         return False
-    # A second, newer frame shows the stream is live and not one stale message.
-    message = wait_for_new_frame(client, config.mount, stamp, config.timeout)
+    # Each requested stream must advance: one live stream must not hide a stalled one.
+    message, stalled = wait_for_new_frame(client, streams, stamps, config.timeout)
     if message is None:
-        print(f"FAIL  no NEW '{config.mount}' frame in {config.timeout:.0f}s (stream is stalled)")
+        for name in stalled:
+            print(f"FAIL  {name:<16} no NEW frame in {config.timeout:.0f}s (stream is stalled)")
+        print("RESULT: FAIL")
         return False
-    print(f"PASS  new frame received, {message['timestamps'][config.mount] - stamp:.3f}s after the first")
+    for name in streams:
+        print(f"PASS  {name:<16} new frame, {message['timestamps'][name] - stamps[name]:.3f}s after the first")
 
     checks = check_message(
         message,

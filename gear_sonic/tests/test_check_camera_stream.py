@@ -11,6 +11,7 @@ from gear_sonic.scripts.check_camera_stream import (
     check_message,
     main,
     parse_size,
+    run,
     wait_for_new_frame,
 )
 
@@ -19,9 +20,14 @@ COLOR_INTR = {"fx": 1.0, "fy": 1.0, "ppx": 1.0, "ppy": 1.0, "width": 1280, "heig
 IR_INTR = {"fx": 1.0, "fy": 1.0, "ppx": 1.0, "ppy": 1.0, "width": 640, "height": 480}
 
 
-def _message(depth_shape=(720, 1280), ir_shape=(480, 640), intrinsics=None, stamp=1.0):
+def _message(depth_shape=(720, 1280), ir_shape=(480, 640), intrinsics=None, stamp=1.0,
+             depth_stamp="same", ir_stamp="same"):
+    timestamps = {"ego_view": stamp}
+    for name, value in (("ego_view_depth", depth_stamp), ("ego_view_ir", ir_stamp)):
+        if value is not None:
+            timestamps[name] = stamp if value == "same" else value
     return {
-        "timestamps": {"ego_view": stamp},
+        "timestamps": timestamps,
         "images": {
             "ego_view": np.zeros((720, 1280, 3), np.uint8),
             "ego_view_depth": np.zeros(depth_shape, np.uint16),
@@ -78,12 +84,48 @@ class _FakeClient:
         return self._messages.pop(0) if self._messages else None
 
 
+ALL = ["ego_view", "ego_view_depth", "ego_view_ir"]
+
+
+def _config(**overrides):
+    return CheckCameraStreamConfig(depth=True, ir=True, timeout=0.2, **overrides)
+
+
 def test_wait_for_new_frame_needs_a_newer_timestamp():
     stale = _message(stamp=1.0)
-    assert wait_for_new_frame(_FakeClient([stale, stale]), "ego_view", 1.0, 0.1) is None
-    assert wait_for_new_frame(_FakeClient([]), "ego_view", None, 0.05) is None
+    after = stale["timestamps"]
+    assert wait_for_new_frame(_FakeClient([stale, stale]), ALL, after, 0.1) == (None, ALL)
+    assert wait_for_new_frame(_FakeClient([]), ALL, None, 0.05) == (None, ALL)
     fresh = _message(stamp=2.0)
-    assert wait_for_new_frame(_FakeClient([stale, fresh]), "ego_view", 1.0, 1.0) is fresh
+    assert wait_for_new_frame(_FakeClient([stale, fresh]), ALL, after, 1.0) == (fresh, [])
+
+
+def test_color_advances_but_ir_is_stalled_fails(capsys):
+    frames = [_message(stamp=1.0)] + [_message(stamp=t, ir_stamp=1.0) for t in (2.0, 3.0)]
+    assert run(_FakeClient(frames), _config()) is False
+    out = capsys.readouterr().out
+    assert "ego_view_ir" in out and "stalled" in out and "RESULT: FAIL" in out
+    assert "ego_view_depth    no NEW" not in out
+
+
+def test_color_advances_but_depth_is_stalled_fails(capsys):
+    frames = [_message(stamp=1.0)] + [_message(stamp=t, depth_stamp=1.0) for t in (2.0, 3.0)]
+    assert run(_FakeClient(frames), _config()) is False
+    assert "ego_view_depth" in capsys.readouterr().out
+
+
+def test_missing_ir_timestamp_fails_even_when_color_advances(capsys):
+    frames = [_message(stamp=t, ir_stamp=None) for t in (1.0, 2.0)]
+    assert run(_FakeClient(frames), _config()) is False
+    assert "ego_view_ir" in capsys.readouterr().out
+    # The same frames pass when IR is not requested.
+    frames = [_message(stamp=t, ir_stamp=None) for t in (1.0, 2.0)]
+    assert run(_FakeClient(frames), CheckCameraStreamConfig(depth=True, timeout=0.2)) is True
+
+
+def test_all_streams_advancing_passes(capsys):
+    assert run(_FakeClient([_message(stamp=1.0), _message(stamp=2.0)]), _config()) is True
+    assert capsys.readouterr().out.count("new frame") == 3
 
 
 def _serve(port_holder, stop, intrinsics):
@@ -93,7 +135,7 @@ def _serve(port_holder, stop, intrinsics):
     port_holder.append(socket.bind_to_random_port("tcp://127.0.0.1"))
     while not stop.is_set():
         schema = ImageMessageSchema(
-            timestamps={"ego_view": time.time()},
+            timestamps=dict.fromkeys(("ego_view", "ego_view_depth", "ego_view_ir"), time.time()),
             images={
                 "ego_view": np.zeros((720, 1280, 3), np.uint8),
                 "ego_view_depth": np.zeros((720, 1280), np.uint16),
