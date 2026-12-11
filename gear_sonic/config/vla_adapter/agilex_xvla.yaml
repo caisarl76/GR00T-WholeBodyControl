@@ -1,0 +1,44 @@
+# Workspace mapping for AgileX (Piper) X-VLA source -> G1. wrist_T_pinch_tcp is measured (Task 10); the other values are
+# still placeholders, so calibrated stays false until the reach gate passes on real data.
+calibrated: false
+pose_mode: absolute   # absolute allows only scale [1, 1, 1]
+scale: [1.0, 1.0, 1.0]
+# Pelvis <- source arm base. Translation +-0.30 m is the AgileX sim URDF arm spacing; not camera-constrained.
+T_pelvis_srcbase:
+  left:
+    - [1.0, 0.0, 0.0, 0.0]
+    - [0.0, 1.0, 0.0, 0.30]
+    - [0.0, 0.0, 1.0, -0.10]
+    - [0.0, 0.0, 0.0, 1.0]
+  right:
+    - [1.0, 0.0, 0.0, 0.0]
+    - [0.0, 1.0, 0.0, -0.30]
+    - [0.0, 0.0, 1.0, -0.10]
+    - [0.0, 0.0, 0.0, 1.0]
+p_center_src:
+  left: [0.0, 0.0, 0.0]
+  right: [0.0, 0.0, 0.0]
+# Piper approach axis +Z -> G1 +X, roll 0. The roll sign is still unverified: check it in a viewer before setting calibrated: true.
+R_src_to_g1:
+  left:
+    - [0.0, 0.0, -1.0]
+    - [0.0, 1.0, 0.0]
+    - [1.0, 0.0, 0.0]
+  right:
+    - [0.0, 0.0, -1.0]
+    - [0.0, 1.0, 0.0]
+    - [1.0, 0.0, 0.0]
+# Wrist -> pinch TCP, measured by eval_adapter_reachability.py tcp-offset: midpoint of the closest points of the thumb/index
+# distal collision geoms at grip 1.0 (MuJoCo), in the wrist_yaw_link frame.
+# Full precision on purpose: the mapper inverse relies on an exact rotation transpose.
+wrist_T_pinch_tcp:
+  left:
+    - [1.0, 0.0, 0.0, 0.11834052307224052]
+    - [0.0, 1.0, 0.0, -0.08591895484575202]
+    - [0.0, 0.0, 1.0, 0.020663627410563278]
+    - [0.0, 0.0, 0.0, 1.0]
+  right:
+    - [1.0, 0.0, 0.0, 0.11832101492856417]
+    - [0.0, 1.0, 0.0, 0.08591299192632894]
+    - [0.0, 0.0, 1.0, 0.02075389904269702]
+    - [0.0, 0.0, 0.0, 1.0]

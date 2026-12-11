@@ -1,0 +1,34 @@
+{
+  "max_reach_waist_fixed_m": 0.1,
+  "max_reach_waist_free_m": 0.25,
+  "gain_m": 0.15,
+  "waist_pitch_limit": [
+    -0.25,
+    0.45
+  ],
+  "fixed_run_joints": {
+    "fixed_at_0": [
+      "waist_yaw_joint",
+      "waist_roll_joint",
+      "waist_pitch_joint"
+    ]
+  },
+  "free_run_joints": {
+    "free": [
+      "waist_yaw_joint",
+      "waist_roll_joint",
+      "waist_pitch_joint"
+    ],
+    "pitch_limit": [
+      -0.25,
+      0.45
+    ]
+  },
+  "waist_q_at_free_max_yaw_roll_pitch": [
+    -5.707158138988755e-06,
+    1.36017203762554e-07,
+    0.44999900000000004
+  ],
+  "design_estimate_pitch_gain_m": 0.15,
+  "criterion": "both wrists forward-shifted from standing pose, pos < 0.01 m, rot < 5.0 deg"
+}

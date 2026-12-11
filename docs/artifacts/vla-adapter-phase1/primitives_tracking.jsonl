@@ -1,0 +1,29 @@
+{"op": "shift_ee", "side": "left", "dxyz": [0.05, 0, 0]}
+{"op": "wait", "seconds": 1.0}
+{"op": "shift_ee", "side": "right", "dxyz": [0.05, 0, 0]}
+{"op": "wait", "seconds": 1.0}
+{"op": "shift_ee", "side": "left", "dxyz": [-0.05, 0, 0]}
+{"op": "wait", "seconds": 1.0}
+{"op": "shift_ee", "side": "right", "dxyz": [-0.05, 0, 0]}
+{"op": "wait", "seconds": 1.0}
+{"op": "shift_ee", "side": "left", "dxyz": [0, 0.05, 0]}
+{"op": "wait", "seconds": 1.0}
+{"op": "shift_ee", "side": "right", "dxyz": [0, 0.05, 0]}
+{"op": "wait", "seconds": 1.0}
+{"op": "shift_ee", "side": "left", "dxyz": [0, -0.05, 0]}
+{"op": "wait", "seconds": 1.0}
+{"op": "shift_ee", "side": "right", "dxyz": [0, -0.05, 0]}
+{"op": "wait", "seconds": 1.0}
+{"op": "shift_ee", "side": "left", "dxyz": [0, 0, 0.05]}
+{"op": "wait", "seconds": 1.0}
+{"op": "shift_ee", "side": "right", "dxyz": [0, 0, 0.05]}
+{"op": "wait", "seconds": 1.0}
+{"op": "shift_ee", "side": "left", "dxyz": [0, 0, -0.05]}
+{"op": "wait", "seconds": 1.0}
+{"op": "shift_ee", "side": "right", "dxyz": [0, 0, -0.05]}
+{"op": "wait", "seconds": 1.0}
+{"op": "rotate_ee", "side": "left", "rotvec": [0, 0, 0.2]}
+{"op": "wait", "seconds": 1.0}
+{"op": "rotate_ee", "side": "right", "rotvec": [0, 0, 0.2]}
+{"op": "wait", "seconds": 1.0}
+{"op": "wait", "seconds": 12.0}
