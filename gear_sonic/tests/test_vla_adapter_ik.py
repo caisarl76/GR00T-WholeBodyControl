@@ -120,3 +120,47 @@ def test_non_finite_input_raises_and_keeps_state():
         ik.solve(l, r)
     np.testing.assert_array_equal(ik.ik.configuration.q, q_before)
     assert np.all(np.isfinite(ik.solve(*ik.fk_wrists(STANDING))))
+
+
+# First 17D pose sent in live sim run 1 (near-straight arms, the singular start of the bad 5 cm move).
+RUN1_SEED = np.array(
+    [0.00018134, 0.00501267, 0.00519857, -0.02348278, 0.00650616, 0.25724494, -0.24118923, -0.58676141, 0.62310094,
+     1.07268512, 1.20677114, -0.08579117, -0.31677938, 0.00238882, 0.20752383, 0.03913396, -0.09673905]
+)  # fmt: skip
+
+
+def shift_right_wrist_up(ik, seed=RUN1_SEED, steps=150):
+    """Seed, move the right wrist target +5 cm in z (pelvis frame), solve `steps` ticks; return (q, residual m)."""
+    ik.seed(seed)
+    l, r = ik.fk_wrists(seed)
+    r = r.copy()
+    r[2, 3] += 0.05
+    for _ in range(steps):
+        q = ik.solve(l, r)
+    return q, np.linalg.norm(ik.fk_wrists(q)[1][:3, 3] - r[:3, 3])
+
+
+def test_small_wrist_shift_does_not_spin_redundant_joints():
+    q, resid = shift_right_wrist_up(Pink17DIK())
+    d = np.abs(q - RUN1_SEED)
+    assert resid < 0.005
+    assert d[UPPER17_JOINT_NAMES.index("right_wrist_roll_joint")] < 0.3
+    assert d[UPPER17_JOINT_NAMES.index("right_shoulder_yaw_joint")] < 0.4
+
+
+def test_wrist_shift_sequence_keeps_waist_pitch_off_its_limit():
+    # The 12 shift_ee lines of primitives_tracking.jsonl (x, y, z; +-5 cm; each wrist), 1 s each. Live sim run 2:
+    # uniform posture weights sent waist_pitch to -0.25 on the +z shift, but the controller barely follows waist pitch.
+    ik = Pink17DIK()
+    ik.seed(RUN1_SEED)
+    lo, hi = ik.model.lowerPositionLimit[ik._idx[2]], ik.model.upperPositionLimit[ik._idx[2]]
+    l, r = (T.copy() for T in ik.fk_wrists(RUN1_SEED))
+    for axis in range(3):
+        for target, d in ((l, 0.05), (r, 0.05), (l, -0.05), (r, -0.05)):
+            target[axis, 3] += d
+            for _ in range(50):
+                q = ik.solve(l, r)
+                assert lo + 0.02 < q[2] < hi - 0.02  # waist_pitch
+            gl, gr = ik.fk_wrists(q)
+            assert np.linalg.norm(gl[:3, 3] - l[:3, 3]) < 0.005
+            assert np.linalg.norm(gr[:3, 3] - r[:3, 3]) < 0.005

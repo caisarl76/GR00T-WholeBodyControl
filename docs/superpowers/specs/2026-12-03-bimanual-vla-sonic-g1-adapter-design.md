@@ -233,9 +233,8 @@ stateDiagram-v2
 |---|---|---|---|
 | `dt` | 0.05 | **0.02** | 변경 |
 | `num_step_per_frame` | 3 | **3** | 확정 (래퍼 테스트 실측 solve 시간 p50 0.56 ms, p99 0.94 ms로 5 ms 예산 이내) |
-| `posture_weight.waist_roll` | 10.0 | 10.0 | 유지 |
-| `posture_weight.waist_pitch` | 10.0 | 10.0 | 유지 |
-| `posture_weight.waist_yaw` | 2.0 | 2.0 | 유지 (Phase 0에서 허리 요가 과하면 올린다) |
+| `posture_cost` | 0.01 | **0.1** | 변경. 실기 시뮬레이션 1차 실행에서 기본값(0.01 + 관절별 가중치)으로 5 cm 이동에 `right_wrist_roll`이 1.7 rad 움직였다. |
+| `posture_weight` | 관절별 (허리 롤·피치 10.0, 허리 요 2.0, 어깨·팔꿈치·손목 0.1~4.0) | **허리 피치 5.0, 허리 롤 10.0, 허리 요 2.0, 팔 관절 전부 1.0** | 변경. 2차 실행에서 전 관절 균일 가중치는 허리 피치를 하한 -0.25 rad까지 보냈지만 제어기는 허리 피치를 거의 따르지 않았으므로(측정 0.000~0.017 rad) IK가 허리에 기대면 안 된다(피치 10.0은 오프라인 재생 잔차 4.7 mm라서 5.0 사용). |
 | `ik_joint_limits.waist_pitch` | [-0.52, 0.9] rad | **[-0.25, 0.45] rad** | 변경 (보수적 시작값, 실기 테스트 후 확장). 주의: `ik_joint_limits`는 현재 코드 어디에서도 읽지 않는 설정이다. 그래서 어댑터 래퍼가 Pinocchio 모델의 관절 한계에 이 값을 직접 넣는다. |
 
 
@@ -267,6 +266,7 @@ stateDiagram-v2
    - 기본 모드(정규화 스칼라 `grip_closed` $c \in [0, 1]$):
      $$\mathbf{q}_{\text{hand}}(c) = \text{clip}(c, 0, 1) \cdot \mathbf{q}_{\text{pinch}}$$
    - 미터 폭 모드(RDT2 등 `aperture_m` $w$ 제공 시): `verify_xr_dex3_controller_pinch.py`의 MuJoCo 기하 트레이스로 미리 생성한 1D 단조 감소 거리 테이블 $d(\alpha)$를 역보간하여 물리적 손끝 간격 $d(\alpha) \approx w$가 되는 $\alpha \in [0, 1]$를 찾고, $w \le 0.005\text{ m}$에서는 파지력 확보를 위해 $\alpha = 1.0$까지 밀어 넣는다.
+   - **시드 그립**: 기동 시 시드 그립은 측정 손 상태와 무관하게 0(열림)이다. 배포 코드의 기본 손 상태가 주먹이라서 측정값을 시드로 쓰면 첫 프레임에 완전 핀치가 명령되기 때문이다.
 4. **변화율 및 하드 리밋 보호**
    - 브릿지의 `HandCommandLimiter`([bridge_planner_publisher.py](../../../gear_sonic/utils/teleop/bridge_planner_publisher.py#L12)) 및 C++ `Dex3Hands`(`MAX_DELTA_Q = 0.25`)와 동일하게 스텝당 `0.25 rad` 제한 및 배포 하드 리밋(`DEPLOY_HAND_HARD_MIN/MAX`) 클램프를 적용한다.
 

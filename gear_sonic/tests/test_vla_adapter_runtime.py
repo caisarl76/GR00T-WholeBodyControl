@@ -160,6 +160,25 @@ def test_grip_primitive_reaches_calibrated_pinch():
     np.testing.assert_allclose(frames[-1]["left_hand_joints"], np.zeros(7), atol=1e-6)
 
 
+def _fist_feedback():
+    lh, rh = np.zeros(7), np.zeros(7)
+    lh[5], rh[5] = -1.552, 1.571  # the deploy's default fist: index_0 reads beyond the pinch pose
+    return fb(lh=lh, rh=rh)
+
+
+def test_seed_grip_is_open_even_when_measured_hands_are_a_fist():
+    core = AdapterCore(CFG, ik=IK)
+    frame = core.tick(0.0, _fist_feedback())
+    assert core.measured.left_grip == 1.0 and core.measured.right_grip == 1.0  # the fist is still logged as measured
+    np.testing.assert_array_equal(frame["left_hand_joints"], np.zeros(7))
+    np.testing.assert_array_equal(frame["right_hand_joints"], np.zeros(7))
+    # A later grip primitive still closes the hand.
+    core.push_chunk(grip(core.current_target, "right", 1.0, now=0.02), now=0.02)
+    frames = run(core, 1.0, t0=0.02, feedback=_fist_feedback)
+    np.testing.assert_allclose(frames[-1]["right_hand_joints"], DEX3_PINCH["right"], atol=1e-5)
+    np.testing.assert_allclose(frames[-1]["left_hand_joints"], np.zeros(7), atol=1e-6)
+
+
 def _no_run(*_):
     raise AssertionError("_run must not be reached")
 
@@ -891,7 +910,9 @@ def test_replay_is_not_pushed_when_the_approach_ends_in_a_fault_hold():
 
 
 def _bent_move(core, t):
-    tcp = IK.fk_wrists(BENT)[0] @ CFG.wrist_T_pinch_tcp["left"]
+    # 1.3 rad: with the adapter's posture regularization the IK shares a smaller bend over several joints,
+    # so 0.9 rad no longer moves the elbow past the 0.5 rad watchdog limit.
+    tcp = IK.fk_wrists(_with(9, STANDING[9] - 1.3))[0] @ CFG.wrist_T_pinch_tcp["left"]
     assert core.push_chunk(adapter.prim.move_tcp(core.current_target, "left", tcp, t), now=t)
 
 

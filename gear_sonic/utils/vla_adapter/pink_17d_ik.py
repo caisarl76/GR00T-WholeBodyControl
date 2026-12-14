@@ -14,6 +14,11 @@ UPPER17_JOINT_NAMES = ("waist_yaw_joint", "waist_roll_joint", "waist_pitch_joint
     f"{side}_{j}_joint" for j in _ARM_JOINTS for side in ("left", "right")
 )
 _LEFT, _RIGHT = "left_wrist_yaw_link", "right_wrist_yaw_link"
+# Live sim run 1: the default 0.01 cost with per-joint weights moved R_wrist_roll 1.7 rad for a 5 cm target shift.
+POSTURE_COST = 0.1
+# Live sim run 2: the controller barely follows waist pitch, so keep the waist stiff (pitch 5: 10 gave 4.7 mm residual).
+# Joints not listed (all arm joints) get weight 1.
+POSTURE_WEIGHT = {"waist_pitch": 5.0, "waist_roll": 10.0, "waist_yaw": 2.0}
 
 
 def upper17_from_body29(body_q: np.ndarray) -> np.ndarray:
@@ -31,6 +36,8 @@ class Pink17DIK:
             instantiate_g1_robot_model(waist_location="upper_body"), ["upper_body_no_hands"]
         )
         settings = BodyIKSolverSettings()
+        settings.posture_cost = POSTURE_COST
+        settings.posture_weight = POSTURE_WEIGHT
         settings.dt = dt
         settings.num_step_per_frame = num_step_per_frame
         self.ik = BodyIKSolver(settings)

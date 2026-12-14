@@ -156,10 +156,11 @@ class AdapterCore:
             self.ik.seed(upper17)
             self.filt.seed(upper17)
             self._sent = self.filt.current_position().astype(float)
-            self._grips = (pair.left_grip, pair.right_grip)
         self.measured = pair
         self._meas17 = upper17
-        self.scheduler.on_feedback(now, pair)
+        # The seed grip is open (0): before any hand command the deploy reports a default fist, which would read as
+        # grip 1.0 and make the first frame command a full pinch. self.measured keeps the measured grips.
+        self.scheduler.on_feedback(now, TargetPair(pair.left, pair.right, 0.0, 0.0))
 
     def _robot_does_not_follow(self, now: float) -> bool:
         """Watchdog: True once a measured joint was further than CMD_MEAS_MAX_RAD from the value sent
