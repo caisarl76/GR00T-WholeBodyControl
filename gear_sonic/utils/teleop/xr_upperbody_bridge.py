@@ -47,6 +47,9 @@ STOP_UPPER_BODY_PRESETS = {
     "calib-full": G1_CALIB_FULL_UPPER_BODY,
 }
 STOP_RELEASE_RAMP_PHASES = {"out", "hold"}
+# zmq_manager.hpp PLANNER_TIMEOUT: after this long without a planner message the deploy tracks body_q_target.
+DEPLOY_PLANNER_TIMEOUT_S = 1.0
+REFERENCE_FRESH_S = 0.1  # --seed-limiter-from reference: the body_q_target used must be this recent
 DEX3_OPEN_HAND = np.zeros(HAND_DOF, dtype=np.float32)
 DEX3_LEFT_STOP_HAND_TUCKED = np.asarray(
     [0.0, 0.7, 1.2, -0.3, -0.3, -0.3, -0.3],
@@ -265,6 +268,21 @@ def _upper_body_from_feedback_payload(payload: dict[str, Any]) -> np.ndarray | N
     if body_q_array.shape[0] < max(G1_UPPER_BODY_JOINT_INDICES) + 1:
         return None
     return body_q_array[G1_UPPER_BODY_JOINT_INDICES].astype(np.float32)
+
+
+def _reference_upper_body_from_feedback_payload(payload: Any) -> np.ndarray | None:
+    """Upper-17 of the deploy's planner reference (`body_q_target`, MuJoCo order), or None if missing/non-finite."""
+
+    if not isinstance(payload, dict) or payload.get("body_q_target") is None:
+        return None
+    try:
+        body_q = np.asarray(payload["body_q_target"], dtype=np.float64).reshape(-1)
+    except (TypeError, ValueError):
+        return None
+    if body_q.shape[0] < max(G1_UPPER_BODY_JOINT_INDICES) + 1:
+        return None
+    upper = body_q[G1_UPPER_BODY_JOINT_INDICES]
+    return upper.astype(np.float32) if np.all(np.isfinite(upper)) else None
 
 
 def _heading_yaw_from_quat_wxyz(quat: Sequence[float] | np.ndarray) -> float | None:
@@ -1092,6 +1110,22 @@ def _send_zmq_json_loop(args: argparse.Namespace) -> int:
     late_feedback_msgpack = None
     late_feedback_poll_s = min(max(recv_timeout_s, 0.001), 0.005)
     feedback_prime = FeedbackPrime()
+    # "reference": seed the limiter from the deploy's planner reference (g1_debug body_q_target) at the first
+    # source frame and whenever the deploy has fallen back to it (no upper body sent for DEPLOY_PLANNER_TIMEOUT_S),
+    # so the deploy sees a step-limited ramp from the reference it was really tracking. No silent measured fallback.
+    seed_from_reference = getattr(args, "seed_limiter_from", "measured") == "reference"
+    reference_sub = None
+    reference_msgpack = None
+    latest_reference: np.ndarray | None = None
+    latest_reference_t = -math.inf
+    last_upper_body_sent_t = -math.inf  # when the deploy last got a planner message carrying upper_body_position
+    if seed_from_reference:
+        import msgpack as reference_msgpack
+
+        reference_sub = context.socket(zmq.SUB)
+        reference_sub.setsockopt_string(zmq.SUBSCRIBE, args.feedback_topic)
+        reference_sub.connect(f"tcp://{args.feedback_host}:{args.feedback_port}")
+        print("[xr_upperbody_bridge] upper-body ramp seeds from the deploy reference body_q_target at the first frame")
     if not args.no_feedback_prime:
         feedback_prime = _read_feedback_prime(
             context=context,
@@ -1100,7 +1134,9 @@ def _send_zmq_json_loop(args: argparse.Namespace) -> int:
             topic=args.feedback_topic,
             timeout_s=args.feedback_prime_timeout_s,
         )
-        if feedback_prime.upper_body is not None:
+        if seed_from_reference:
+            pass  # the filter stays unseeded until the first source frame; start messages carry no upper body
+        elif feedback_prime.upper_body is not None:
             filt.seed(feedback_prime.upper_body)
             print(
                 "[xr_upperbody_bridge] seeded upper-body ramp from feedback "
@@ -1117,7 +1153,10 @@ def _send_zmq_json_loop(args: argparse.Namespace) -> int:
         elif args.anchor_planner_heading:
             print("[xr_upperbody_bridge] feedback heading unavailable; planner facing will use source coordinates")
     late_feedback_pending = (
-        args.start_control and not args.allow_unseeded_start_control and feedback_prime.upper_body is None
+        args.start_control
+        and not args.allow_unseeded_start_control
+        and feedback_prime.upper_body is None
+        and not seed_from_reference
     )
     if late_feedback_pending and args.no_feedback_prime:
         print(
@@ -1157,11 +1196,29 @@ def _send_zmq_json_loop(args: argparse.Namespace) -> int:
         )
 
     def send_start_command() -> None:
-        for message in build_start_control_messages(
-            heading_yaw=planner_heading_yaw,
-            upper_body_position=filt.current_position(),
-        ):
+        nonlocal last_upper_body_sent_t
+        upper_body = filt.current_position()
+        messages = build_start_control_messages(heading_yaw=planner_heading_yaw, upper_body_position=upper_body)
+        for message in messages:
             pub.send(message)
+        if len(messages) > 1:  # a planner hold message went out; without an upper body the deploy uses its reference
+            last_upper_body_sent_t = time.monotonic() if upper_body is not None else -math.inf
+
+    def poll_reference() -> None:
+        """Drain the feedback SUB (every loop pass, so its queue never goes stale) and keep the newest reference."""
+        nonlocal latest_reference, latest_reference_t
+        topic_bytes = args.feedback_topic.encode()
+        while True:
+            try:
+                raw = reference_sub.recv(zmq.NOBLOCK)
+            except zmq.Again:
+                return
+            try:
+                payload = reference_msgpack.unpackb(raw[len(topic_bytes) :] if raw.startswith(topic_bytes) else raw, raw=False)
+            except Exception:
+                continue
+            reference = _reference_upper_body_from_feedback_payload(payload)
+            latest_reference, latest_reference_t = reference, time.monotonic()  # a bad field clears the old one
 
     def poll_late_feedback() -> bool:
         nonlocal late_feedback_pending, planner_heading_yaw
@@ -1227,6 +1284,8 @@ def _send_zmq_json_loop(args: argparse.Namespace) -> int:
                     last_start_command_time = now
             if late_feedback_pending:
                 poll_late_feedback()
+            if reference_sub is not None:
+                poll_reference()
             try:
                 raw = sub.recv()
             except zmq.Again:
@@ -1251,6 +1310,7 @@ def _send_zmq_json_loop(args: argparse.Namespace) -> int:
                             warn_invalid_frame("invalid stop planner command", exc)
                             continue
                         planner_publisher.send(prepared)
+                        last_upper_body_sent_t = time.monotonic()
                         pub.send(manager_state_message)
                         published += 1
                     if args.once:
@@ -1342,6 +1402,7 @@ def _send_zmq_json_loop(args: argparse.Namespace) -> int:
                             warn_invalid_frame("invalid stop planner command", exc)
                             continue
                         planner_publisher.send(prepared)
+                        last_upper_body_sent_t = time.monotonic()
                         previous_frame = frame
                         pub.send(manager_state_message)
                         published += 1
@@ -1355,6 +1416,18 @@ def _send_zmq_json_loop(args: argparse.Namespace) -> int:
                     break
                 continue
 
+            if seed_from_reference and now - last_upper_body_sent_t > DEPLOY_PLANNER_TIMEOUT_S:
+                # The deploy tracks body_q_target now (first frame, or after a gap): start the ramp there.
+                # ponytail: a gap within a few ms of the deploy's 1 s timeout can land on either side of it.
+                if latest_reference is None or now - latest_reference_t > REFERENCE_FRESH_S:
+                    warn_invalid_frame(
+                        "live frame (no fresh finite body_q_target in g1_debug feedback to seed from)",
+                        ValueError("waiting for the deploy reference"),
+                    )
+                    if args.once:
+                        break
+                    continue
+                filt.seed(latest_reference)
             stop_release_completed = False
             filter_snapshot = filt.snapshot()
             planner_command = build_frame_planner_command(
@@ -1378,6 +1451,7 @@ def _send_zmq_json_loop(args: argparse.Namespace) -> int:
             except Exception:
                 filt.restore(filter_snapshot)
                 raise
+            last_upper_body_sent_t = time.monotonic()
             previous_frame = frame
             last_tracking_frame = frame_with_current_upper_body_position(frame, filt)
             pub.send(
@@ -1416,6 +1490,8 @@ def _send_zmq_json_loop(args: argparse.Namespace) -> int:
             pub.send(build_command_message(start=False, stop=True, planner=True))
         if late_feedback_sub is not None:
             late_feedback_sub.close(linger=0)
+        if reference_sub is not None:
+            reference_sub.close(linger=0)
         sub.close(linger=0)
         pub.close(linger=0)
         context.term()
@@ -1630,6 +1706,17 @@ def build_arg_parser() -> argparse.ArgumentParser:
         "--no-feedback-prime",
         action="store_true",
         help="Do not seed the upper-body rate limiter from measured robot feedback.",
+    )
+    parser.add_argument(
+        "--seed-limiter-from",
+        choices=("measured", "reference"),
+        default="measured",
+        help=(
+            "zmq-json source: seed the upper-body rate limiter from the measured pose at startup (default, teleop) "
+            "or from the deploy's planner reference (g1_debug body_q_target) at the first live frame and after "
+            "every gap longer than the deploy's 1 s planner timeout. With 'reference', frames wait (are not "
+            "published) until a fresh finite body_q_target arrives."
+        ),
     )
     parser.add_argument(
         "--allow-unseeded-start-control",

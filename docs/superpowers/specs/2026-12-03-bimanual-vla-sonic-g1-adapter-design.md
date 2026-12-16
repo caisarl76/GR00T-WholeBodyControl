@@ -279,6 +279,7 @@ stateDiagram-v2
    - 주요 안전 설정:
      - `max_joint_step = 0.05` rad/frame (50 Hz에서 최대 관절 속도 2.5 rad/s 제한). 브릿지 기본값 0.03은 텔레옵용으로 그대로 두고, 어댑터 실행 때만 `--max-joint-step 0.05`를 넘긴다. 어댑터 안의 필터와 브릿지 프로세스의 필터에 같은 값을 쓴다. 근거는 §7.1.1의 측정이다. 이 값은 기구학 계산으로 정했으므로, SONIC이 2.5 rad/s 목표를 균형을 잃지 않고 따라가는지는 Phase 0 ②와 Phase 1에서 확인한다.
      - 기동 시 `g1_debug` 피드백 시딩 완료 전에는 제어 시작(`start=True`) 거부(`--allow-unseeded-start-control` 실기 사용 금지).
+     - **인계(handover)**: 어댑터 실행 때 브릿지는 `--seed-limiter-from reference`로 스텝 제한기를 측정 자세가 아니라 배포가 그때 따르던 기준(`g1_debug`의 `body_q_target` 상체 17)에서 첫 프레임과 1초 넘는 끊김 뒤마다 다시 시작하고, 그 값이 없으면 발행하지 않고 기다리므로 배포는 직전 기준에서 어댑터 명령까지 틱당 0.05 rad 이하로 옮겨 간다(어댑터 IK의 시작점은 측정 자세 그대로다).
      - 초기 기동 시 `anchor_frame_planner_heading`으로 로봇의 현재 측정 yaw를 기준 헤딩으로 고정하여 원치 않는 제자리 회전 방지.
      - 종료 또는 비상 정지 시 `stop_upper_body_preset="straight"` 및 `stop_hand_preset="tucked-thumb"`으로 2초간 부드럽게 복귀 후 2초간 홀드.
      - **명령-측정 감시(워치독)**: 어댑터는 보낸 17D 값과 측정한 17D 값을 매 틱 비교한다. 한 관절이라도 차이가 0.5 rad를 넘는 상태가 0.5초 동안 끊기지 않고 이어지면 `SAFE_STOP`으로 간다(`CMD_MEAS_MAX_RAD = 0.5`, `CMD_MEAS_MAX_S = 0.5`). 로그에 관절 이름, 측정값, 전송값을 한 번 남기고, 틱 로그의 `hold_reason`은 `cmd_meas_mismatch`가 된다. 루프의 종료 코드는 1이다.

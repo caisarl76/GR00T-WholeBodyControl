@@ -2,7 +2,12 @@
 
     eval_adapter_sim_gates.py <gate> --adapter-log <jsonl> --feedback-log <jsonl> --out <json>
                               [--base-truth <jsonl>] [--kill-time T] [--min-segments N]
+    eval_adapter_sim_gates.py step --adapter-log <jsonl> --out <json> [--received-log <jsonl> --feedback-log <jsonl>]
     eval_adapter_sim_gates.py grasp --trials <json> --out <json>
+
+step with --received-log also judges what the deploy received: the handover step from its last upper-body
+reference (the bridge's last upper_body_position if one came within 1 s, else body_q_target from --feedback-log)
+to the first received adapter frame, and every consecutive received frame.
 
 Inputs: the adapter tick log (`run_bimanual_vla_adapter.py --log`) and the feedback record
 (`--record-feedback` / `--record-only`). Both use the same monotonic clock (`t`), so `--kill-time`
@@ -18,9 +23,9 @@ import sys
 
 import numpy as np
 
-from gear_sonic.utils.teleop.xr_upperbody_bridge import G1_UPPER_BODY_JOINT_INDICES
+from gear_sonic.utils.teleop.xr_upperbody_bridge import DEPLOY_PLANNER_TIMEOUT_S, G1_UPPER_BODY_JOINT_INDICES
 from gear_sonic.utils.vla_adapter.gates import pose_error
-from gear_sonic.utils.vla_adapter.pink_17d_ik import Pink17DIK
+from gear_sonic.utils.vla_adapter.pink_17d_ik import UPPER17_JOINT_NAMES, Pink17DIK
 
 POS_P95_M, ROT_P95_DEG, IK_P99_MS = 0.025, 10.0, 5.0  # tracking
 STILL_S = 0.5  # target must be unchanged for this long before its error counts
@@ -250,6 +255,43 @@ def gate_hold(args):
     return _verdict("hold", failed, wrist_drift_m=drift, hold_start_t=t0, **metrics)
 
 
+def _received_step(args, t_first_adapter):
+    """What the deploy received (--received-log, record_planner_messages.py): the handover step from the deploy's
+    last upper-body reference to the first received adapter frame, and every consecutive received step."""
+    rx = [r for r in _read_jsonl(args.received_log, "--received-log", tolerate_torn_tail=True) if r.get("topic") == "planner"]
+    t_rx = _column(rx, "t", (), "received log") if rx else np.zeros(0)
+    # The adapter stamps a tick before publishing it, so its first frame cannot reach the bridge's PUB earlier.
+    i0 = next((i for i in range(len(rx)) if t_rx[i] >= t_first_adapter and rx[i].get("upper_body_position") is not None), None)
+    if i0 is None:
+        _missing("received log has no planner upper_body_position at or after the adapter's first frame")
+    got = [r for r in rx[i0:] if r.get("upper_body_position") is not None]
+    if len(got) < MIN_STEP_TICKS:
+        _missing(f"only {len(got)} received frames with upper_body_position, need {MIN_STEP_TICKS}")
+    q = _column(got, "upper_body_position", (17,), "received log")
+    prev = rx[i0 - 1] if i0 > 0 else None
+    # The deploy keeps the last planner message's upper body for PLANNER_TIMEOUT (zmq_manager.hpp); a planner message
+    # without one, or none for that long, leaves it on its own reference body_q_target.
+    if prev is not None and prev.get("upper_body_position") is not None and t_rx[i0] - t_rx[i0 - 1] < DEPLOY_PLANNER_TIMEOUT_S:
+        last_ref, src = np.asarray(prev["upper_body_position"], dtype=float), "bridge_upper_body_position"
+        if last_ref.shape != (17,) or not np.all(np.isfinite(last_ref)):
+            _missing("received log: the last upper_body_position before the adapter is not 17 finite values")
+    else:
+        fb = _feedback(args)
+        t_fb = _column(fb, "t", (), "feedback log")
+        j = int(np.searchsorted(t_fb, t_rx[i0], side="left")) - 1  # strictly before the deploy got the adapter frame
+        if j < 0 or t_rx[i0] - t_fb[j] >= MAX_GAP_S:
+            _missing(f"feedback log has no sample within {MAX_GAP_S} s before the first received adapter frame")
+        body = np.asarray(fb[j].get("body_q_target") or [], dtype=float)
+        if body.ndim != 1 or body.size <= max(G1_UPPER_BODY_JOINT_INDICES) or not np.all(np.isfinite(body)):
+            _missing("feedback log: body_q_target before the first received adapter frame missing or not finite")
+        last_ref, src = body[G1_UPPER_BODY_JOINT_INDICES], "body_q_target"
+    d = np.abs(q[0] - last_ref)
+    step = np.abs(np.diff(q, axis=0)).max(axis=1)
+    return {"handover_step_rad": float(d.max()), "handover_joint": UPPER17_JOINT_NAMES[int(d.argmax())],
+            "handover_ref_source": src, "received_max_step_rad": float(step.max()),
+            "received_frames_over": int((step > MAX_STEP_RAD + STEP_TOL).sum()), "n_received": len(got)}  # fmt: skip
+
+
 def gate_step(args):
     ad = [r for r in _read_jsonl(args.adapter_log, "--adapter-log") if r.get("upper_body_position") is not None]
     if len(ad) < MIN_STEP_TICKS:
@@ -257,7 +299,14 @@ def gate_step(args):
     q = _column(ad, "upper_body_position", (17,), "adapter log")
     step = np.abs(np.diff(q, axis=0)).max(axis=1)
     over = int((step > MAX_STEP_RAD + STEP_TOL).sum())
-    return _verdict("step", ["frames_over"] if over else [], frames_over=over, max_step_rad=float(step.max()), n_ticks=len(ad))
+    metrics = {"frames_over": over, "max_step_rad": float(step.max()), "n_ticks": len(ad)}
+    failed = ["frames_over"] if over else []
+    if args.received_log is not None:
+        rx = _received_step(args, float(_column(ad[:1], "t", (), "adapter log")[0]))
+        failed += [n for n, bad in (("handover_step", rx["handover_step_rad"] > MAX_STEP_RAD + STEP_TOL),
+                                    ("received_frames_over", rx["received_frames_over"] > 0)) if bad]  # fmt: skip
+        metrics.update(rx)
+    return _verdict("step", failed, **metrics)
 
 
 def gate_kill(args):
@@ -314,6 +363,7 @@ def main(argv=None) -> int:
     ap.add_argument("--adapter-log")
     ap.add_argument("--feedback-log")
     ap.add_argument("--base-truth", help="JSONL {t, pos: [x, y, z]} of the pelvis from the simulator (hold, kill)")
+    ap.add_argument("--received-log", help="step: JSONL of the planner messages the deploy received (record_planner_messages.py)")
     ap.add_argument("--trials")
     ap.add_argument("--kill-time", type=float, help="adapter kill time on the logs' monotonic clock")
     ap.add_argument("--min-segments", type=int, default=10, help="tracking: still segments with a new target")

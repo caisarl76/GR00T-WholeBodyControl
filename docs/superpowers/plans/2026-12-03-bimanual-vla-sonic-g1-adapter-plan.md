@@ -739,7 +739,7 @@ def test_tcp_offset_is_in_front_of_wrist(tmp_path):
 |---|---|---|
 | `tracking` | 목표가 0.5초 이상 멈춘 구간에서, 측정 `body_q_measured`의 FK 손목과 전송 목표 손목의 오차 | 위치 p95 ≤ 0.025 m, 회전 p95 ≤ 10°, `ik_ms` p99 < 5 |
 | `hold` | `TRACKING → HOLD` 뒤 10초 구간. 넘어짐은 `base_quat_measured`(IMU, `wxyz`)의 기울기로, 골반 이동과 높이는 `--base-truth`(시뮬레이터 베이스 참값)로 잰다 | 손목 위치 드리프트 ≤ 0.01 m, 골반 수평 이동 ≤ 0.03 m, 기울기 > 0.5 rad인 프레임 0개, 높이(z)가 시작값의 80% 아래로 내려간 프레임 0개. 구간 시작에서 측정 손목이 어댑터 목표에서 0.05 m 안에 있어야 한다 |
-| `step` | 연속한 전송 17D의 차이 | 0.05 rad를 넘는 프레임 0개 |
+| `step` | 연속한 전송 17D의 차이. `--received-log <jsonl>`(배포가 받은 planner 메시지, `record_planner_messages.py`)를 주면 배포가 받은 것도 잰다: (a) 인계 스텝 = 첫 수신 어댑터 프레임과 배포의 직전 기준(1초 안에 온 브릿지 `upper_body_position`이 있으면 그것, 없으면 `--feedback-log`의 그 직전 `body_q_target` 상체 17), (b) 연속한 수신 프레임의 차이. 보고서에 `max_step_rad`(어댑터), `received_max_step_rad`, `handover_step_rad`를 적는다. `--received-log`를 주었는데 파일이나 필드가 없으면 증거 없음 | (a), (b)와 어댑터 프레임 모두 0.05 rad(+1e-6)를 넘는 프레임 0개 |
 | `kill` | 어댑터 강제 종료 시각 뒤 5초 구간 (`--kill-time`으로 준다). `--adapter-log`가 필요하다(마지막 틱이 `TRACKING`이고 종료 시각 직전이어야 한다). 넘어짐은 `base_quat_measured`로, 높이는 `--base-truth`로 잰다 | 기울기 > 0.5 rad인 프레임 0개, 높이가 시작값의 80% 아래로 내려간 프레임 0개. 종료 시각에 측정 손목이 어댑터의 마지막 목표에서 0.05 m 안에 있어야 한다 |
 | `grasp` | `--trials <json>`: 시행별 물체 높이 시계열 | 10회 중 8회 이상: 5 cm 이상 들어 3초 유지 |
 
@@ -769,7 +769,7 @@ def test_grasp_gate_counts(tmp_path):
 - [ ] **Step 2: 실패 확인.** → FAIL.
 - [ ] **Step 3: 구현.** → PASS 확인.
 - [ ] **Step 4: 시뮬레이션 스택을 띄운다** (`h100_174`, `jihun-`으로 시작하는 컨테이너). 구성 요소는 넷이다. (1) MuJoCo 시뮬레이터 `gear_sonic/scripts/run_sim_loop.py`. 로봇은 처음에 탄성 밴드에 매달려 있다. 밴드를 내리고 풀어서 서 있는 상태로 만든 뒤에 측정한다. 서 있는지는 시뮬레이터 베이스 참값(`--base-truth` 로그)의 높이와 관절 변화 0.05 rad 미만으로 확인한다(`base_trans_measured`는 고정 상수라서 쓰지 않는다). (2) `gear_sonic_deploy`를 `--input-type zmq_manager`로. (3) 브릿지:
-  `python gear_sonic/utils/teleop/xr_upperbody_bridge.py --source zmq-json --source-port 5560 --source-topic xr_teleop --max-joint-step 0.05 --start-control --send-stop-on-exit` (피드백 시딩과 헤딩 고정은 기본값을 쓴다. `--allow-unseeded-start-control`은 쓰지 않는다.) (4) 어댑터: `run_bimanual_vla_adapter.py --source primitives --input <jsonl> --log <jsonl> --record-feedback <jsonl> --allow-uncalibrated`.
+  `python gear_sonic/utils/teleop/xr_upperbody_bridge.py --source zmq-json --source-port 5560 --source-topic xr_teleop --max-joint-step 0.05 --start-control --send-stop-on-exit --bind-host 127.0.0.1 --seed-limiter-from reference` (헤딩 고정은 기본값을 쓴다. `--seed-limiter-from reference`는 브릿지의 스텝 제한기를 측정 자세가 아니라 배포가 쓰던 기준 `body_q_target`에서 첫 프레임 때, 그리고 1초 넘게 끊긴 뒤에 다시 시작한다. 기준이 없으면 발행하지 않고 기다린다. `--allow-unseeded-start-control`은 쓰지 않는다.) (4) 어댑터: `run_bimanual_vla_adapter.py --source primitives --input <jsonl> --log <jsonl> --record-feedback <jsonl> --allow-uncalibrated`. (5) 브릿지보다 먼저 `gear_sonic/scripts/record_planner_messages.py --out <jsonl>`(루프백 5556의 수동 SUB). `step` 판정은 `--received-log <그 jsonl> --feedback-log <jsonl>`을 함께 준다.
 - [ ] **Step 5: 측정 실행과 판정.**
   - `primitives_tracking.jsonl`: 양팔 `shift_ee` 여섯 방향(±5 cm), `rotate_ee` 두 번, 각 동작 뒤 `wait 1.0`, 마지막에 `wait 12.0`. 이 한 번의 실행으로 `tracking`, `hold`, `step` 게이트를 판정한다.
   - `tracking`이 위치 오차만으로 불합격이면: 설계서 §7.1의 폐루프 보정(Task 9의 `--reanchor-measured`)을 켜고 한 번 더 잰다. 이 플래그는 절대 이동(`move_tcp`, `move_ee`)의 시작 포즈만 측정 포즈에 다시 고정한다. `wait`, `grip`, `shift_ee`, `rotate_ee`에는 영향이 없다. 그래도 불합격이면 불합격으로 보고한다.

@@ -372,6 +372,88 @@ def test_step_gate_too_few_ticks_is_evidence_missing(tmp_path):
     assert_missing(run_gate(tmp_path, "step", synth_step(step=0.01, n=10)))
 
 
+def synth_received(tmp_path, ramp, n=120, last_bridge_age_s=38.0, with_target=True):
+    """Adapter frames all at A; the deploy's reference before them is REF (0.27 rad away on one wrist roll).
+    The bridge forwards A either at once (ramp=False, the A/B 1 handover) or step-limited from REF (ramp=True)."""
+    a = STANDING.copy()
+    ref = a.copy()
+    ref[6] -= 0.27
+    adapter = [tick(100.0 + i * DT, state="HOLD", q17=a) for i in range(n)]
+    body = np.zeros(29)
+    body[G1_UPPER_BODY_JOINT_INDICES] = ref
+    fb = [{"t": 95.0 + i * DT, **({"body_q_target": body.tolist()} if with_target else {})} for i in range(int(10 / DT))]
+    rx = [{"t": 100.0 - last_bridge_age_s, "topic": "planner", "mode": [0], "upper_body_position": ref.tolist()},
+          {"t": 100.0 - last_bridge_age_s + 0.001, "topic": "manager_state"}]  # fmt: skip
+    for i in range(3, n):  # the bridge missed the adapter's first 3 frames (ZMQ slow joiner)
+        q = ref + np.clip(a - ref, -0.05 * (i - 2), 0.05 * (i - 2)) if ramp else a
+        rx.append({"t": 100.0 + i * DT + 0.002, "topic": "planner", "mode": [0], "upper_body_position": q.tolist()})
+    data = synth_step(step=0.0, n=n)
+    data["adapter"], data["feedback"] = adapter, fb
+    data["extra"] = ["--received-log", str(_jsonl(tmp_path / "rx.jsonl", rx))]
+    return data
+
+
+def test_step_gate_received_handover_jump_fails(tmp_path):
+    r = run_gate(tmp_path, "step", synth_received(tmp_path, ramp=False))
+    assert r["verdict"] == "FAIL" and r["failed"] == ["handover_step"], r
+    assert r["handover_step_rad"] == pytest.approx(0.27, abs=1e-6) and r["handover_ref_source"] == "body_q_target"
+    assert r["max_step_rad"] == 0.0 and r["received_max_step_rad"] == 0.0  # the old check alone would pass
+
+
+def test_step_gate_received_ramp_passes(tmp_path):
+    r = run_gate(tmp_path, "step", synth_received(tmp_path, ramp=True))
+    assert r["verdict"] == "PASS", r
+    assert r["handover_step_rad"] == pytest.approx(0.05, abs=1e-6) and r["received_max_step_rad"] <= 0.05 + 1e-6
+
+
+def test_step_gate_received_uses_a_recent_bridge_upper_body_as_the_last_reference(tmp_path):
+    # A bridge upper_body_position 0.5 s before the adapter is what the deploy still tracks (timeout 1 s).
+    r = run_gate(tmp_path, "step", synth_received(tmp_path, ramp=False, last_bridge_age_s=0.5))
+    assert r["handover_ref_source"] == "bridge_upper_body_position" and r["verdict"] == "FAIL"
+
+
+def test_step_gate_received_consecutive_jump_fails(tmp_path):
+    data = synth_received(tmp_path, ramp=True)
+    rx = [json.loads(line) for line in (tmp_path / "rx.jsonl").read_text().splitlines()]
+    rx[60]["upper_body_position"][2] += 0.2
+    _jsonl(tmp_path / "rx.jsonl", rx)
+    r = run_gate(tmp_path, "step", data)
+    assert r["verdict"] == "FAIL" and "received_frames_over" in r["failed"] and r["received_frames_over"] == 2
+
+
+def test_step_gate_received_log_missing_is_evidence_missing(tmp_path):
+    data = synth_received(tmp_path, ramp=True)
+    data["extra"] = ["--received-log", str(tmp_path / "nope.jsonl")]
+    assert_missing(run_gate(tmp_path, "step", data))
+
+
+def test_step_gate_received_without_body_q_target_is_evidence_missing(tmp_path):
+    assert_missing(run_gate(tmp_path, "step", synth_received(tmp_path, ramp=True, with_target=False)))
+
+
+def test_record_planner_messages_writes_the_fields_the_gate_reads():
+    from gear_sonic.scripts.record_planner_messages import record_one
+    from gear_sonic.utils.teleop.xr_upperbody_bridge import (
+        build_heading_hold_planner_message,
+        build_manager_state_message,
+        build_start_control_messages,
+    )
+
+    q = np.linspace(-0.1, 0.1, 17)
+    p = record_one(build_heading_hold_planner_message(0.0, upper_body_position=q), 5.0)
+    assert p["t"] == 5.0 and p["topic"] == "planner" and np.allclose(p["upper_body_position"], q, atol=1e-6)
+    assert "upper_body_position" not in record_one(build_heading_hold_planner_message(0.0), 5.0)
+    c = record_one(build_start_control_messages(heading_yaw=None, upper_body_position=None)[-1], 6.0)
+    assert c["topic"] == "command" and c["start"] == [1] and c["stop"] == [0]
+    assert record_one(build_manager_state_message(stream_mode=5), 7.0)["topic"] == "manager_state"
+    assert record_one(b"other", 8.0) == {"t": 8.0, "topic": "unknown"}
+
+
+def test_step_gate_without_received_log_keeps_the_old_report(tmp_path):
+    r = run_gate(tmp_path, "step", synth_step(step=0.05))
+    assert r["verdict"] == "PASS" and "handover_step_rad" not in r
+
+
 # ---- kill ----
 
 
