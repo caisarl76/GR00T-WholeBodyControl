@@ -974,3 +974,15 @@ def test_run_installs_sigterm_and_sighup_as_ctrl_c(monkeypatch):
     args = adapter.build_arg_parser().parse_args(["--record-only", "--record-feedback", "/dev/null", "--feedback-port", "5999"])
     assert adapter._run(args, None, None, None) == 7
     assert seen == {signal.SIGTERM: signal.default_int_handler, signal.SIGHUP: signal.default_int_handler}
+
+
+def test_delta_replay_is_resolved_once_not_again_after_the_approach():
+    # Constant +3 cm delta on the left arm. Resolving it again after the approach would command +6 cm.
+    row = np.array([0.03, 0, 0, 1, 0, 0, 1, 0, 0, 0] + [0, 0, 0, 1, 0, 0, 1, 0, 0, 0], dtype=float)
+    kw = {"raw": np.tile(row, (30, 1)), "step_dt_s": 1 / 15, "pose_mode": "delta_chunk_start"}
+    code, core, sent, logs, _ = _loop2(400, replay=kw)
+    states = [l["state"] for l in logs]
+    assert code == 0 and _runs(states) == ["HOLD", "RAMP_TO_TRACK", "TRACKING"] * 2 + ["HOLD"]
+    start, end = (np.array(logs[k]["target_tcp"]["left"])[:3, 3] for k in (0, -1))
+    assert abs(np.linalg.norm(end - start) - 0.03) < 2e-3
+    np.testing.assert_allclose(logs[-1]["target_tcp"]["right"], logs[0]["target_tcp"]["right"], atol=2e-3)

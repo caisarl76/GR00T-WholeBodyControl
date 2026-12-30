@@ -5,6 +5,7 @@ The adapter never writes Unitree DDS. It publishes `topic + JSON` on ZMQ; the br
 """
 
 import argparse
+import dataclasses
 import json
 import logging
 from pathlib import Path
@@ -407,9 +408,9 @@ def load_replay(cfg: WorkspaceConfig, path: str | Path) -> dict:
     return kw
 
 
-def replay_approach(core: AdapterCore, replay: dict, now: float) -> CanonicalBimanualChunk:
-    """Speed-limited move (move_tcp profile) of both arms from the current target to the first replay pose."""
-    first = core.to_pelvis(decode_xvla_ee6d(created_monotonic_s=now, **replay))
+def replay_approach(core: AdapterCore, first: CanonicalBimanualChunk, now: float) -> CanonicalBimanualChunk:
+    """Speed-limited move (move_tcp profile) of both arms from the current target to the first pose of `first`
+    (the replay, already resolved to pelvis-frame targets)."""
     cur = core.current_target
     left = prim.move_tcp(cur, "left", arm_target_to_se3(first.left[0]), now).left
     right = prim.move_tcp(cur, "right", arm_target_to_se3(first.right[0]), now).right
@@ -529,8 +530,12 @@ def run_loop(
                     # First HOLD (after the first feedback): approach the first replay pose. Next HOLD: the
                     # approach ended without a fault hold, so push the replay, stamped now.
                     try:
-                        chunk = replay_approach(core, replay, now) if replay_stage == 0 else None
-                        ok = core.push_chunk(chunk or decode_xvla_ee6d(created_monotonic_s=now, **replay), now)
+                        if replay_stage == 0:  # resolve once: a delta replay must not be re-anchored after the approach
+                            resolved = core.to_pelvis(decode_xvla_ee6d(created_monotonic_s=now, **replay))
+                            chunk = replay_approach(core, resolved, now)
+                        else:
+                            chunk = dataclasses.replace(resolved, created_monotonic_s=now)
+                        ok = core.push_chunk(chunk, now)
                     except ValueError as e:
                         log.warning("%s", e)
                         ok = False
