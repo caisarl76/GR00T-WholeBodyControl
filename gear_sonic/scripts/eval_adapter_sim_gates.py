@@ -194,11 +194,17 @@ def gate_tracking(args):
             bounds.append(i)
     bounds.append(len(ticks))
     segs = [(t_ad[a], t_ad[b - 1], M[a]) for a, b in zip(bounds, bounds[1:]) if t_ad[b - 1] - t_ad[a] >= STILL_S]
+    excl = sorted({int(x) for x in (args.exclude_segments or "").split(",") if x.strip()})
+    if any(not 0 <= k < len(segs) for k in excl):
+        _missing(f"--exclude-segments {excl} outside the {len(segs)} still segments")
     t_fb = _column(fb, "t", (), "feedback log")
     ik = Pink17DIK()
     pos, rot, per_seg, distinct, prev = [], [], [], 0, None
-    for t0, t1, row in segs:
+    for k, (t0, t1, row) in enumerate(segs):
         target = [row[:16].reshape(4, 4), row[16:].reshape(4, 4)]
+        if k in excl:  # target judged unreachable (e.g. the hand inside the thigh): not judged, listed in the report
+            prev = target
+            continue
         moved = prev is not None and any(
             pose_error(a, b)[0] > DISTINCT_POS_M or np.degrees(pose_error(a, b)[1]) > DISTINCT_ROT_DEG for a, b in zip(prev, target)
         )
@@ -216,7 +222,7 @@ def gate_tracking(args):
         pos += sp
         rot += sr
         distinct += int(moved)
-        per_seg.append({"t": float(t0), "pos_m_max": max(sp), "pos_m_median": float(np.median(sp)),
+        per_seg.append({"idx": k, "t": float(t0), "pos_m_max": max(sp), "pos_m_median": float(np.median(sp)),
                         "rot_deg_max": max(sr), "rot_deg_median": float(np.median(sr))})  # fmt: skip
     if len(pos) < MIN_TRACK_SAMPLES:
         _missing(f"only {len(pos)} feedback samples in still segments ({len(segs)} segments), need {MIN_TRACK_SAMPLES}")
@@ -227,7 +233,8 @@ def gate_tracking(args):
     failed = [n for n, bad in (("pos_p95", p95 > POS_P95_M), ("rot_p95", r95 > ROT_P95_DEG), ("ik_ms_p99", k99 >= IK_P99_MS),
                                ("segment_median", bad_seg)) if bad]  # fmt: skip
     return _verdict("tracking", failed, pos_m_p95=p95, rot_deg_p95=r95, ik_ms_p99=k99, n_segments=distinct,
-                    n_samples=len(pos), per_segment=per_seg, n_fault_ticks=0, min_segments=args.min_segments)  # fmt: skip
+                    n_samples=len(pos), per_segment=per_seg, n_fault_ticks=0, min_segments=args.min_segments,
+                    excluded_segments=excl)  # fmt: skip
 
 
 def gate_hold(args):
@@ -367,6 +374,7 @@ def main(argv=None) -> int:
     ap.add_argument("--trials")
     ap.add_argument("--kill-time", type=float, help="adapter kill time on the logs' monotonic clock")
     ap.add_argument("--min-segments", type=int, default=10, help="tracking: still segments with a new target")
+    ap.add_argument("--exclude-segments", help="tracking: comma-separated still-segment indices (0-based) not to judge")
     ap.add_argument("--out", required=True)
     try:
         args = ap.parse_args(argv)

@@ -213,6 +213,21 @@ def test_tracking_gate_two_bad_segments_fail(tmp_path):
     assert r["verdict"] == "FAIL" and "segment_median" in r["failed"]
 
 
+def test_tracking_gate_excluded_segments_are_not_judged(tmp_path):
+    # Unreachable targets (e.g. a hand inside the thigh) can be left out by index; the report says which ones.
+    data = synth(rot_err_deg=5, seg_errs=[0.010] * 6 + [0.05] + [0.010] * 7 + [0.05])
+    data["extra"] += ["--exclude-segments", "6,14"]
+    r = run_gate(tmp_path, "tracking", data)
+    assert r["verdict"] == "PASS" and r["excluded_segments"] == [6, 14], r
+    assert [s["idx"] for s in r["per_segment"]] == [i for i in range(15) if i not in (6, 14)]
+
+
+def test_tracking_gate_exclude_unknown_segment_is_evidence_missing(tmp_path):
+    data = synth(pos_err=0.010, rot_err_deg=5)
+    data["extra"] += ["--exclude-segments", "99"]
+    assert_missing(run_gate(tmp_path, "tracking", data))
+
+
 def test_tracking_gate_one_bad_segment_fails_even_if_pooled_p95_ok(tmp_path):
     r = run_gate(tmp_path, "tracking", synth(rot_err_deg=5, seg_errs=[0.010] * 11 + [0.05]))
     assert r["verdict"] == "FAIL" and "segment_median" in r["failed"]
