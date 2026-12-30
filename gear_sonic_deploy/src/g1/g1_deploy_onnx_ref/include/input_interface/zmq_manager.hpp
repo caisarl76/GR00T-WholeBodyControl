@@ -430,12 +430,16 @@ class ZMQManager : public InputInterface {
             std::cout << "[ZMQManager] Started control in streamed motion mode" << std::endl;
           }
           if (pose_interface_->ManagedHandoffPending() &&
-              std::chrono::steady_clock::now() - pose_handoff_started_ > std::chrono::seconds(5)) {
-            operator_state.stop = true;
-            planner_state.enabled = false;
-            planner_state.initialized = false;
-            pose_interface_->SuspendManagedStream();
-            return;
+              std::chrono::steady_clock::now() - pose_handoff_started_ > std::chrono::seconds(1)) {
+            // Wait without a deadline, as upstream does: stopping here drops a standing robot
+            // into damping. The outgoing planner still runs, so stop any walking command.
+            const auto movement = movement_state_buffer.GetDataWithTime().data;
+            movement_state_buffer.SetData(MovementState(
+                static_cast<int>(LocomotionMode::IDLE), {0.0f, 0.0f, 0.0f},
+                movement ? movement->facing_direction : std::array<double, 3>{1.0, 0.0, 0.0}, -1.0f, -1.0f));
+            std::cout << "[ZMQManager] Still waiting for the first pose packet; holding the previous mode in IDLE"
+                      << std::endl;
+            pose_handoff_started_ = std::chrono::steady_clock::now();  // Repeat the message every second.
           }
           pose_interface_->handle_input(motion_reader, current_motion, current_frame,
                                        operator_state, reinitialize_heading,

@@ -16,7 +16,8 @@ so callbacks can be driven without adding test hooks to production classes.
 
 Coverage includes fresh first-pose retention on both subscriber orderings,
 stale and malformed first poses, reference/playback preservation while preparing,
-planner readiness and initialization deadlines, stop precedence, rapid reversals,
+planner readiness and the planner initialization deadline, a pose stream that never
+arrives (no stop, IDLE, late commit), stop precedence, rapid reversals,
 control-source ownership at commit, SMPL encoder preservation while waiting,
 world-heading rebasing (including wraparound and chained commits), and obsolete
 inference generations.
