@@ -270,18 +270,31 @@ int main() {
       require(f.op.stop && !f.planner.enabled && f.current == before_stop,
               "stop during preparation must not enable or replace the reference");
     }
-    for (bool destination_planner : {false, true}) {
+    {
       Fixture f;
-      if (destination_planner) { f.pose(); f.command(false); f.tick(); }
-      f.command(destination_planner); f.tick();
-      if (destination_planner)
-        f.manager.planner_init_started_ = std::chrono::steady_clock::now() - std::chrono::seconds(6);
-      else
-        f.manager.pose_handoff_started_ = std::chrono::steady_clock::now() - std::chrono::seconds(6);
+      f.pose(); f.command(false); f.tick();
+      f.command(true); f.tick();
+      f.manager.planner_init_started_ = std::chrono::steady_clock::now() - std::chrono::seconds(6);
       auto before_timeout = f.current;
       f.tick();
       require(f.op.stop && !f.planner.enabled && f.current == before_timeout,
-              "handoff deadline must stop without replacing the reference");
+              "planner initialization deadline must stop without replacing the reference");
+    }
+    {
+      Fixture f;
+      f.movement_buffer.SetData(MovementState(static_cast<int>(LocomotionMode::WALK), {1, 0, 0}, {0, 1, 0}, 0.3, -1));
+      f.command(false); f.tick();
+      f.manager.pose_handoff_started_ = std::chrono::steady_clock::now() - std::chrono::seconds(6);
+      f.tick();
+      require(!f.op.stop && f.op.play && f.planner.enabled && f.current == f.original,
+              "a pose stream that never arrives must not stop control or drop the planner reference");
+      const auto movement = f.movement_buffer.GetDataWithTime().data;
+      require(movement->locomotion_mode == static_cast<int>(LocomotionMode::IDLE) &&
+              movement->movement_direction[0] == 0 && movement->facing_direction[1] == 1,
+              "a robot walking into a missing pose stream must stand still and keep its facing");
+      f.pose(); f.tick();
+      require(f.current->name == "streamed" && !f.planner.enabled && !f.op.stop,
+              "a late first pose must still complete the handoff");
     }
     for (const auto& yaws : {std::array<double, 3>{0.0, M_PI / 4, -0.3},
                              std::array<double, 3>{0.4, -0.5, 0.9},

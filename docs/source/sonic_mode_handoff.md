@@ -37,8 +37,11 @@ Managed handoffs do not run the legacy pause/reset sequence. Deployment retains
 a fresh first pose packet in either subscriber delivery order, keeps the outgoing
 reference active during preparation, and checks planner readiness on subsequent
 input ticks instead of blocking for 100 ms. Invalid or stale destination packets
-do not commit a pose transition. The existing five-second deployment preparation
-failure deadline stops control rather than waiting indefinitely.
+do not commit a pose transition. If no valid pose packet arrives, deployment
+waits without a deadline, as upstream does: after one second it sets the outgoing
+planner to IDLE (standing, same facing) and repeats a warning every second. Until
+2026-12-21 it stopped control after five seconds, which left a standing robot in
+damping. The upstream five-second planner initialization deadline still stops control.
 
 The reference switch rebases heading so that an outgoing trajectory that has
 already turned does not snap back to its earlier heading. Explicit operator
